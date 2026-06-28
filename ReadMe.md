@@ -1,7 +1,6 @@
 # Graph Anti-Reflection Coating for Heterophilic Message Passing
 
-<!-- <img width="1824" height="649" alt="Image" src="https://github.com/user-attachments/assets/3102ad8a-95af-45d7-a5a6-43e520d3a15e" /> -->
-
+<img width="1826" height="649" alt="Image" src="https://github.com/user-attachments/assets/2626ccf3-5733-4ebf-803e-10c3b1cceecd" />
 
 ## Overview
 
