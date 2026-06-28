@@ -1,0 +1,671 @@
+"""
+GARC: Graph Anti-Reflection Coating for heterophilic message passing.
+
+Run examples
+------------
+    python main.py 0                  # Cora
+    python main.py 3 --epochs 500     # Chameleon
+
+Dataset id mapping is intentionally kept compatible with the attached code:
+0=Cora, 1=Citeseer, 2=Pubmed, 3=Chameleon, 4=Squirrel,
+5=Actor, 6=Cornell, 7=Texas, else=Wisconsin.
+
+Requires: torch, torch_geometric, tqdm(optional)
+"""
+
+import argparse
+import copy
+import math
+import random
+from typing import Optional, Tuple
+
+import numpy as np
+import torch
+import torch.nn as nn
+import torch.nn.functional as F
+from torch import Tensor
+
+from torch_geometric.datasets import Planetoid, WikipediaNetwork, Actor, WebKB
+from torch_geometric.utils import add_remaining_self_loops, to_undirected
+
+try:
+    from tqdm import tqdm
+except Exception:  # pragma: no cover - tqdm is optional
+    tqdm = None
+
+
+# -----------------------------------------------------------------------------
+# Utilities
+# -----------------------------------------------------------------------------
+
+
+def set_seed(seed: int) -> None:
+    random.seed(seed)
+    np.random.seed(seed)
+    torch.manual_seed(seed)
+    torch.cuda.manual_seed_all(seed)
+    torch.backends.cudnn.deterministic = True
+    torch.backends.cudnn.benchmark = False
+
+
+@torch.no_grad()
+def accuracy(logits: Tensor, y: Tensor, mask: Tensor) -> float:
+    if mask.sum().item() == 0:
+        return 0.0
+    pred = logits.argmax(dim=-1)
+    return (pred[mask] == y[mask]).float().mean().item()
+
+
+def cross_entropy_with_label_smoothing(logits: Tensor, target: Tensor, smoothing: float = 0.0) -> Tensor:
+    if smoothing <= 0.0:
+        return F.cross_entropy(logits, target)
+    num_classes = logits.size(-1)
+    log_probs = F.log_softmax(logits, dim=-1)
+    with torch.no_grad():
+        true_dist = torch.zeros_like(log_probs)
+        true_dist.fill_(smoothing / max(1, num_classes - 1))
+        true_dist.scatter_(1, target.unsqueeze(1), 1.0 - smoothing)
+    return torch.mean(torch.sum(-true_dist * log_probs, dim=-1))
+
+
+def dropedge(edge_index: Tensor, p: float, training: bool) -> Tensor:
+    """Simple edge dropout compatible with the attached training style."""
+    if p <= 0.0 or not training:
+        return edge_index
+    keep = torch.rand(edge_index.size(1), device=edge_index.device) > p
+    return edge_index[:, keep]
+
+
+# -----------------------------------------------------------------------------
+# Dataset loading: same data_id mapping as the attached code
+# -----------------------------------------------------------------------------
+
+
+def load_dataset(data_id: int, device: Optional[torch.device] = None):
+    if data_id == 0:
+        dataset = Planetoid(root='/tmp/Cora', name='Cora')
+    elif data_id == 1:
+        dataset = Planetoid(root='/tmp/Citeseer', name='Citeseer')
+    elif data_id == 2:
+        dataset = Planetoid(root='/tmp/Pubmed', name='Pubmed')
+    elif data_id == 3:
+        dataset = WikipediaNetwork(root='/tmp/Chameleon', name='chameleon')
+    elif data_id == 4:
+        dataset = WikipediaNetwork(root='/tmp/Squirrel', name='squirrel')
+    elif data_id == 5:
+        dataset = Actor(root='/tmp/Actor')
+    elif data_id == 6:
+        dataset = WebKB(root='/tmp/Cornell', name='Cornell')
+    elif data_id == 7:
+        dataset = WebKB(root='/tmp/Texas', name='Texas')
+    else:
+        dataset = WebKB(root='/tmp/Wisconsin', name='Wisconsin')
+
+    data = dataset[0]
+    if device is not None:
+        data = data.to(device)
+
+    # Many heterophily benchmarks provide 10 split masks.  The attached code
+    # uses the first split, so this implementation does the same.
+    if data.train_mask.dim() == 2:
+        data.train_mask = data.train_mask[:, 0]
+        data.val_mask = data.val_mask[:, 0]
+        data.test_mask = data.test_mask[:, 0]
+    return dataset, data
+
+
+# -----------------------------------------------------------------------------
+# GARC layer
+# -----------------------------------------------------------------------------
+
+
+class PortScalarMLP(nn.Module):
+    """Port-wise scalar MLP g_{phi,p}(d) used for the detuning magnitude."""
+
+    def __init__(self, ports: int, hidden: int = 8, out_bias_init: float = -2.0):
+        super().__init__()
+        self.ports = ports
+        self.hidden = hidden
+        self.w1 = nn.Parameter(torch.empty(ports, hidden))
+        self.b1 = nn.Parameter(torch.zeros(ports, hidden))
+        self.w2 = nn.Parameter(torch.empty(ports, hidden))
+        self.b2 = nn.Parameter(torch.full((ports,), float(out_bias_init)))
+        self.reset_parameters()
+
+    def reset_parameters(self) -> None:
+        nn.init.xavier_uniform_(self.w1)
+        nn.init.xavier_uniform_(self.w2)
+        nn.init.zeros_(self.b1)
+        # b2 is initialized in __init__ to keep delta close to pi/2 at start.
+
+    def forward(self, d: Tensor) -> Tensor:
+        # d: [E, P]
+        h = torch.tanh(d.unsqueeze(-1) * self.w1.unsqueeze(0) + self.b1.unsqueeze(0))
+        return (h * self.w2.unsqueeze(0)).sum(dim=-1) + self.b2.unsqueeze(0)
+
+
+class GARCLayer(nn.Module):
+    """
+    One GARC message-passing layer.
+
+    For each directed edge (j -> i) and port p, this layer computes
+        q_{ji,p}, omega_{ji,p}, alpha^C_{ji,p}
+    and aggregates
+        q * (omega * W_T h_j + gamma * alpha^C * W_C(h_i - h_j))
+    with self-anchored gated normalization.
+    """
+
+    def __init__(
+        self,
+        dim: int,
+        ports: int = 4,
+        bz: float = 5.0,
+        b_soft: float = 3.0,
+        delta_max: float = math.pi / 6,
+        gamma_max: float = 1.0,
+        gamma_init: float = 0.2,
+        lambda0: float = 1.0,
+        eps_g: float = 1e-6,
+        beta_init: float = 0.5,
+        detune_hidden: int = 8,
+        fixed_quarter: bool = False,
+        no_contrast: bool = False,
+        no_participation: bool = False,
+        eps: float = 1e-12,
+    ):
+        super().__init__()
+        if ports <= 0:
+            raise ValueError("ports must be positive")
+        if bz <= 0:
+            raise ValueError("bz must be positive")
+        if not (0.0 < delta_max <= math.pi / 6 + 1e-12):
+            raise ValueError("delta_max must satisfy 0 < delta_max <= pi/6")
+        if gamma_max <= 0:
+            raise ValueError("gamma_max must be positive")
+        if lambda0 <= 0:
+            raise ValueError("lambda0 must be positive")
+        if eps_g <= 0:
+            raise ValueError("eps_g must be positive")
+
+        self.dim = dim
+        self.ports = ports
+        self.bz = float(bz)
+        self.b_soft = float(b_soft)
+        self.delta_max = float(delta_max)
+        self.gamma_max = float(gamma_max)
+        self.lambda0 = float(lambda0)
+        self.eps_g = float(eps_g)
+        self.fixed_quarter = fixed_quarter
+        self.no_contrast = no_contrast
+        self.no_participation = no_participation
+        self.eps = float(eps)
+
+        self.coeff_norm = nn.LayerNorm(dim)
+        self.out_norm = nn.LayerNorm(dim)
+
+        self.impedance = nn.Linear(dim, ports)
+        self.detune = PortScalarMLP(ports, hidden=detune_hidden)
+
+        # Gate parameters: u_q,p^T |LN(h_i)-LN(h_j)| + v_q,p^T (LN(h_i) * LN(h_j))
+        self.u_q = nn.Parameter(torch.empty(ports, dim))
+        self.v_q = nn.Parameter(torch.empty(ports, dim))
+        self.a_q = nn.Parameter(torch.zeros(ports))
+        self.b_q = nn.Parameter(torch.zeros(ports))
+
+        # Per-port source and contrast maps W_T,p and W_C,p.
+        self.W_T = nn.Parameter(torch.empty(ports, dim, dim))
+        self.W_C = nn.Parameter(torch.empty(ports, dim, dim))
+
+        gamma_ratio = min(max(gamma_init / gamma_max, 1e-4), 1.0 - 1e-4)
+        self.raw_gamma = nn.Parameter(torch.full((ports,), math.log(gamma_ratio / (1.0 - gamma_ratio))))
+
+        beta_init = min(max(beta_init, 1e-4), 1.0 - 1e-4)
+        self.raw_beta = nn.Parameter(torch.tensor(math.log(beta_init / (1.0 - beta_init))))
+
+        self.last_zeta: Optional[Tensor] = None
+        self.last_coefficients = {}
+
+        self.reset_parameters()
+
+    def reset_parameters(self) -> None:
+        nn.init.xavier_uniform_(self.impedance.weight)
+        nn.init.zeros_(self.impedance.bias)
+        nn.init.xavier_uniform_(self.u_q)
+        nn.init.xavier_uniform_(self.v_q)
+        nn.init.zeros_(self.a_q)
+        nn.init.zeros_(self.b_q)
+        for p in range(self.ports):
+            nn.init.xavier_uniform_(self.W_T[p])
+            nn.init.xavier_uniform_(self.W_C[p])
+
+    @property
+    def gamma(self) -> Tensor:
+        return self.gamma_max * torch.sigmoid(self.raw_gamma)
+
+    @property
+    def beta(self) -> Tensor:
+        return torch.sigmoid(self.raw_beta)
+
+    def _bounded_log_impedance(self, h_norm: Tensor) -> Tensor:
+        raw = self.impedance(h_norm)
+        return self.bz * torch.tanh(raw / self.bz)
+
+    def _coefficients(self, zeta: Tensor, edge_index: Tensor, h_norm: Tensor) -> Tuple[Tensor, Tensor, Tensor, Tensor]:
+        """Return q, omega, alpha_c, d for all directed edges and ports."""
+        src, dst = edge_index  # source j, target i
+        zeta_src = zeta[src]  # [E, P]
+        zeta_dst = zeta[dst]  # [E, P]
+
+        # Virtual coating z_c = sqrt(z_j z_i) and balanced reflection rho.
+        z_src = torch.exp(zeta_src)
+        z_dst = torch.exp(zeta_dst)
+        z_c = torch.sqrt(torch.clamp(z_src * z_dst, min=self.eps))
+        rho = (z_src - z_c) / (z_src + z_c + self.eps)
+
+        kappa = zeta_dst - zeta_src
+        d = torch.abs(kappa)
+
+        if self.fixed_quarter:
+            delta = torch.full_like(d, math.pi / 2)
+        else:
+            delta_logits = self.detune(d)
+            delta = math.pi / 2 + self.delta_max * torch.sigmoid(delta_logits)
+
+        rho2 = rho.pow(2)
+        cos_delta = torch.cos(delta)
+        sin_delta = torch.sin(delta)
+        D = (1.0 - rho2).pow(2) + 4.0 * rho2 * cos_delta.pow(2)
+        sqrt_D = torch.sqrt(torch.clamp(D, min=self.eps))
+
+        bar_r = 2.0 * rho * cos_delta / sqrt_D
+        bar_r = torch.clamp(bar_r, min=-1.0, max=1.0)
+        omega = (1.0 - rho2) / sqrt_D
+        omega = torch.clamp(omega, min=0.0, max=1.0)
+
+        chi = 2.0 * rho * sin_delta / (1.0 + rho2 + self.eps)
+        chi = torch.clamp(chi, min=-1.0, max=1.0)
+        alpha_c = torch.sqrt(torch.clamp(bar_r.pow(2) + chi.pow(2), min=0.0))
+        alpha_c = torch.clamp(alpha_c, min=0.0, max=math.sqrt(2.0))
+
+        # Participation gate q.
+        if self.no_participation:
+            q = torch.ones_like(d)
+        else:
+            h_src_norm = h_norm[src]
+            h_dst_norm = h_norm[dst]
+            abs_diff = torch.abs(h_dst_norm - h_src_norm)
+            prod = h_dst_norm * h_src_norm
+            g_u = abs_diff @ self.u_q.t()
+            g_v = prod @ self.v_q.t()
+            q = torch.sigmoid(g_u + g_v + d * self.a_q.unsqueeze(0) + self.b_q.unsqueeze(0))
+
+        self.last_coefficients = {
+            "q_mean": q.detach().mean().item(),
+            "omega_mean": omega.detach().mean().item(),
+            "alpha_c_mean": alpha_c.detach().mean().item(),
+            "d_mean": d.detach().mean().item(),
+        }
+        return q, omega, alpha_c, d
+
+    def forward(self, h: Tensor, edge_index: Tensor) -> Tensor:
+        src, dst = edge_index
+        num_nodes = h.size(0)
+
+        h_norm = self.coeff_norm(h)
+        zeta = self._bounded_log_impedance(h_norm)
+        self.last_zeta = zeta
+
+        q, omega, alpha_c, _ = self._coefficients(zeta, edge_index, h_norm)
+
+        # Precompute node-wise branch projections for all ports.
+        # Shape: [N, P, D]
+        T_all = torch.einsum("nd,pod->npo", h, self.W_T)
+        C_all = torch.einsum("nd,pod->npo", h, self.W_C)
+
+        agg = h.new_zeros((num_nodes, self.dim))
+        gate_mass = h.new_zeros((num_nodes,))
+        gamma = self.gamma
+
+        # Port loop avoids materializing an [E, P, D] tensor, which is large on Squirrel/Pubmed.
+        for p in range(self.ports):
+            t_msg = T_all[src, p, :]
+            c_msg = C_all[dst, p, :] - C_all[src, p, :]
+            if self.no_contrast:
+                branch = omega[:, p].unsqueeze(-1) * t_msg
+            else:
+                branch = (
+                    omega[:, p].unsqueeze(-1) * t_msg
+                    + gamma[p] * alpha_c[:, p].unsqueeze(-1) * c_msg
+                )
+            msg = q[:, p].unsqueeze(-1) * branch
+            agg.index_add_(0, dst, msg)
+
+        gate_mass.index_add_(0, dst, q.sum(dim=1))
+        denom = self.lambda0 + self.eps_g + gate_mass
+        h_bar = (self.lambda0 * h + agg) / denom.unsqueeze(-1)
+        mixed = (1.0 - self.beta) * h + self.beta * h_bar
+        return self.out_norm(mixed)
+
+    def regularization_terms(
+        self,
+        edge_index: Tensor,
+        eta_range: float = 1.0,
+        tau_cap: float = 1.0,
+        tau_kappa: float = 0.05,
+    ) -> Tuple[Tensor, Tensor]:
+        """Return (L_imp, L_ac) for this layer using the latest forward pass."""
+        if self.last_zeta is None:
+            zero = next(self.parameters()).new_tensor(0.0)
+            return zero, zero
+
+        zeta = self.last_zeta
+        # L_imp: center the common impedance scale and softly discourage extremes.
+        center = zeta.mean(dim=0).pow(2).mean()
+        range_pen = F.relu(torch.abs(zeta) - self.b_soft).pow(2).mean()
+        l_imp = center + eta_range * range_pen
+
+        # L_ac: weak anti-collapse penalty on edge log-ratio mass.
+        src, dst = edge_index
+        mask = src != dst
+        if mask.any():
+            d = torch.abs(zeta[dst[mask]] - zeta[src[mask]])
+            m_hat = torch.clamp(d, max=tau_cap).mean(dim=0)
+            l_ac = F.relu(tau_kappa - m_hat).pow(2).mean()
+        else:
+            l_ac = zeta.new_tensor(0.0)
+        return l_imp, l_ac
+
+
+class GARCNet(nn.Module):
+    def __init__(
+        self,
+        in_dim: int,
+        hidden_dim: int,
+        num_classes: int,
+        layers: int = 2,
+        ports: int = 4,
+        dropout: float = 0.5,
+        bz: float = 5.0,
+        b_soft: float = 3.0,
+        delta_max: float = math.pi / 6,
+        gamma_max: float = 1.0,
+        gamma_init: float = 0.2,
+        lambda0: float = 1.0,
+        eps_g: float = 1e-6,
+        beta_init: float = 0.5,
+        detune_hidden: int = 8,
+        fixed_quarter: bool = False,
+        no_contrast: bool = False,
+        no_participation: bool = False,
+    ):
+        super().__init__()
+        self.dropout = float(dropout)
+        self.encoder = nn.Linear(in_dim, hidden_dim)
+        self.encoder_norm = nn.LayerNorm(hidden_dim)
+        self.layers = nn.ModuleList([
+            GARCLayer(
+                dim=hidden_dim,
+                ports=ports,
+                bz=bz,
+                b_soft=b_soft,
+                delta_max=delta_max,
+                gamma_max=gamma_max,
+                gamma_init=gamma_init,
+                lambda0=lambda0,
+                eps_g=eps_g,
+                beta_init=beta_init,
+                detune_hidden=detune_hidden,
+                fixed_quarter=fixed_quarter,
+                no_contrast=no_contrast,
+                no_participation=no_participation,
+            )
+            for _ in range(layers)
+        ])
+        self.classifier = nn.Linear(hidden_dim, num_classes)
+
+    def forward(self, x: Tensor, edge_index: Tensor) -> Tensor:
+        h = F.dropout(x, p=self.dropout, training=self.training)
+        h = self.encoder(h)
+        h = self.encoder_norm(h)
+        h = F.relu(h)
+        h = F.dropout(h, p=self.dropout, training=self.training)
+
+        for layer_idx, layer in enumerate(self.layers):
+            h = layer(h, edge_index)
+            if layer_idx + 1 < len(self.layers):
+                h = F.dropout(h, p=self.dropout, training=self.training)
+
+        h = F.dropout(h, p=self.dropout, training=self.training)
+        return self.classifier(h)
+
+    def regularization_terms(
+        self,
+        edge_index: Tensor,
+        eta_range: float = 1.0,
+        tau_cap: float = 1.0,
+        tau_kappa: float = 0.05,
+    ) -> Tuple[Tensor, Tensor]:
+        l_imp_total = None
+        l_ac_total = None
+        for layer in self.layers:
+            l_imp, l_ac = layer.regularization_terms(
+                edge_index=edge_index,
+                eta_range=eta_range,
+                tau_cap=tau_cap,
+                tau_kappa=tau_kappa,
+            )
+            l_imp_total = l_imp if l_imp_total is None else l_imp_total + l_imp
+            l_ac_total = l_ac if l_ac_total is None else l_ac_total + l_ac
+        if l_imp_total is None:
+            zero = next(self.parameters()).new_tensor(0.0)
+            return zero, zero
+        scale = 1.0 / max(1, len(self.layers))
+        return l_imp_total * scale, l_ac_total * scale
+
+    @torch.no_grad()
+    def diagnostics(self) -> dict:
+        if len(self.layers) == 0:
+            return {}
+        out = {}
+        for k in ["q_mean", "omega_mean", "alpha_c_mean", "d_mean"]:
+            vals = [layer.last_coefficients.get(k) for layer in self.layers if k in layer.last_coefficients]
+            if vals:
+                out[k] = float(sum(vals) / len(vals))
+        if self.layers:
+            gammas = torch.cat([layer.gamma.detach().cpu() for layer in self.layers])
+            betas = torch.stack([layer.beta.detach().cpu() for layer in self.layers])
+            out["gamma_mean"] = float(gammas.mean().item())
+            out["beta_mean"] = float(betas.mean().item())
+        return out
+
+
+# -----------------------------------------------------------------------------
+# Training / evaluation
+# -----------------------------------------------------------------------------
+
+
+@torch.no_grad()
+def evaluate(model: nn.Module, data) -> Tuple[float, float, float]:
+    model.eval()
+    logits = model(data.x, data.edge_index)
+    train_acc = accuracy(logits, data.y, data.train_mask)
+    val_acc = accuracy(logits, data.y, data.val_mask)
+    test_acc = accuracy(logits, data.y, data.test_mask)
+    return train_acc, val_acc, test_acc
+
+
+def parse_args() -> argparse.Namespace:
+    parser = argparse.ArgumentParser(description="GARC: Graph Anti-Reflection Coating")
+    parser.add_argument('data', type=int, help='0=Cora,1=Citeseer,2=Pubmed,3=Chameleon,4=Squirrel,5=Actor,6=Cornell,7=Texas,else=Wisconsin')
+    parser.add_argument('--device', type=str, default='cuda' if torch.cuda.is_available() else 'cpu')
+    parser.add_argument('--seed', type=int, default=42)
+
+    parser.add_argument('--epochs', type=int, default=1000)
+    parser.add_argument('--patience', type=int, default=200)
+    parser.add_argument('--eval_every', type=int, default=1)
+    parser.add_argument('--lr', type=float, default=1e-3)
+    parser.add_argument('--weight_decay', type=float, default=5e-4)
+    parser.add_argument('--no_cosine', action='store_true', help='disable cosine LR schedule')
+    parser.add_argument('--grad_clip', type=float, default=5.0)
+
+    parser.add_argument('--hidden', type=int, default=64)
+    parser.add_argument('--layers', type=int, default=2)
+    parser.add_argument('--ports', type=int, default=4)
+    parser.add_argument('--dropout', type=float, default=0.5)
+    parser.add_argument('--dropedge', type=float, default=0.0)
+    parser.add_argument('--label_smooth', type=float, default=0.0)
+
+    parser.add_argument('--bz', type=float, default=5.0, help='bounded log-impedance range B_z')
+    parser.add_argument('--b_soft', type=float, default=3.0, help='soft range threshold B_soft')
+    parser.add_argument('--delta_max', type=float, default=math.pi / 6)
+    parser.add_argument('--gamma_max', type=float, default=1.0)
+    parser.add_argument('--gamma_init', type=float, default=0.2)
+    parser.add_argument('--lambda0', type=float, default=1.0, help='self-anchor weight')
+    parser.add_argument('--eps_g', type=float, default=1e-6, help='gated denominator epsilon')
+    parser.add_argument('--beta_init', type=float, default=0.5)
+    parser.add_argument('--detune_hidden', type=int, default=8)
+
+    parser.add_argument('--lambda_imp', type=float, default=1e-4)
+    parser.add_argument('--lambda_ac', type=float, default=0.0)
+    parser.add_argument('--eta_range', type=float, default=1.0)
+    parser.add_argument('--tau_cap', type=float, default=1.0)
+    parser.add_argument('--tau_kappa', type=float, default=0.05)
+
+    parser.add_argument('--fixed_quarter', action='store_true', help='ablation: force delta=pi/2')
+    parser.add_argument('--no_contrast', action='store_true', help='ablation: remove contrast branch')
+    parser.add_argument('--no_participation', action='store_true', help='ablation: set q=1')
+    parser.add_argument('--no_self_loops', action='store_true', help='do not add remaining self loops')
+    parser.add_argument('--no_undirected', action='store_true', help='do not convert edge_index to undirected')
+    parser.add_argument('--save_path', type=str, default='', help='optional path to save best model state_dict')
+    return parser.parse_args()
+
+
+def main() -> None:
+    args = parse_args()
+    set_seed(args.seed)
+
+    device = torch.device(args.device)
+    dataset, data = load_dataset(args.data, device=device)
+
+    if not args.no_undirected:
+        data.edge_index = to_undirected(data.edge_index, num_nodes=data.num_nodes)
+    if not args.no_self_loops:
+        data.edge_index, _ = add_remaining_self_loops(data.edge_index, num_nodes=data.num_nodes)
+    data.edge_index = data.edge_index.to(device)
+
+    model = GARCNet(
+        in_dim=dataset.num_node_features,
+        hidden_dim=args.hidden,
+        num_classes=dataset.num_classes,
+        layers=args.layers,
+        ports=args.ports,
+        dropout=args.dropout,
+        bz=args.bz,
+        b_soft=args.b_soft,
+        delta_max=args.delta_max,
+        gamma_max=args.gamma_max,
+        gamma_init=args.gamma_init,
+        lambda0=args.lambda0,
+        eps_g=args.eps_g,
+        beta_init=args.beta_init,
+        detune_hidden=args.detune_hidden,
+        fixed_quarter=args.fixed_quarter,
+        no_contrast=args.no_contrast,
+        no_participation=args.no_participation,
+    ).to(device)
+
+    optimizer = torch.optim.AdamW(model.parameters(), lr=args.lr, weight_decay=args.weight_decay)
+    scheduler = None
+    if not args.no_cosine:
+        scheduler = torch.optim.lr_scheduler.CosineAnnealingLR(optimizer, T_max=args.epochs, eta_min=args.lr * 0.1)
+
+    best_val = -1.0
+    best_test_at_best_val = 0.0
+    best_epoch = 0
+    best_state = None
+    bad_count = 0
+
+    iterator = range(1, args.epochs + 1)
+    if tqdm is not None:
+        iterator = tqdm(iterator, desc='train', dynamic_ncols=True)
+
+    for epoch in iterator:
+        model.train()
+        optimizer.zero_grad(set_to_none=True)
+
+        train_edge_index = dropedge(data.edge_index, args.dropedge, training=True)
+        logits = model(data.x, train_edge_index)
+        ce = cross_entropy_with_label_smoothing(
+            logits[data.train_mask],
+            data.y[data.train_mask],
+            smoothing=args.label_smooth,
+        )
+        l_imp, l_ac = model.regularization_terms(
+            edge_index=data.edge_index,
+            eta_range=args.eta_range,
+            tau_cap=args.tau_cap,
+            tau_kappa=args.tau_kappa,
+        )
+        loss = ce + args.lambda_imp * l_imp + args.lambda_ac * l_ac
+
+        if not torch.isfinite(loss):
+            print(f"[warn] non-finite loss at epoch {epoch}; skipping")
+            continue
+
+        loss.backward()
+        if args.grad_clip > 0:
+            torch.nn.utils.clip_grad_norm_(model.parameters(), max_norm=args.grad_clip)
+        optimizer.step()
+        if scheduler is not None:
+            scheduler.step()
+
+        do_eval = (epoch % args.eval_every == 0) or (epoch == args.epochs)
+        if do_eval:
+            train_acc, val_acc, test_acc = evaluate(model, data)
+            if val_acc > best_val:
+                best_val = val_acc
+                best_test_at_best_val = test_acc
+                best_epoch = epoch
+                best_state = copy.deepcopy(model.state_dict())
+                bad_count = 0
+            else:
+                bad_count += args.eval_every
+
+            diag = model.diagnostics()
+            diag_str = " ".join([f"{k}={v:.4f}" for k, v in diag.items()])
+            lr_now = optimizer.param_groups[0]['lr']
+            print(
+                f"[{epoch:04d}] loss={loss.item():.4f} ce={ce.item():.4f} "
+                f"imp={l_imp.item():.4f} ac={l_ac.item():.4f} lr={lr_now:.2e} | "
+                f"train={train_acc:.4f} val={val_acc:.4f} test={test_acc:.4f} | "
+                f"best_val={best_val:.4f} test@best_val={best_test_at_best_val:.4f} "
+                f"epoch={best_epoch} | {diag_str}"
+            )
+
+            if bad_count >= args.patience:
+                print(f"Early stopping at epoch {epoch}; best epoch={best_epoch}")
+                break
+
+    if best_state is not None:
+        model.load_state_dict(best_state)
+
+    train_acc, val_acc, test_acc = evaluate(model, data)
+    print("=" * 80)
+    print(f"Dataset: {dataset.__class__.__name__} | num_nodes={data.num_nodes} | num_edges={data.edge_index.size(1)}")
+    print(f"Best epoch={best_epoch}")
+    print(f"Best Val Acc={best_val:.4f}, Test Acc@BestVal={best_test_at_best_val:.4f}")
+    print(f"Loaded-best Final Train={train_acc:.4f}, Val={val_acc:.4f}, Test={test_acc:.4f}")
+
+    if args.save_path:
+        torch.save({
+            'model_state_dict': model.state_dict(),
+            'args': vars(args),
+            'best_epoch': best_epoch,
+            'best_val': best_val,
+            'test_at_best_val': best_test_at_best_val,
+        }, args.save_path)
+        print(f"Saved best checkpoint to {args.save_path}")
+
+
+if __name__ == "__main__":
+    main()
