@@ -50,16 +50,52 @@ def set_seed(seed: int) -> None:
 
 @torch.no_grad()
 def accuracy(logits: Tensor, y: Tensor, mask: Tensor) -> float:
+    mask = mask.bool()
     if mask.sum().item() == 0:
         return 0.0
     pred = logits.argmax(dim=-1)
     return (pred[mask] == y[mask]).float().mean().item()
 
 
+def assert_finite(name: str, x: Tensor) -> None:
+    """Fail early with a useful message instead of silently poisoning parameters."""
+    if not torch.isfinite(x).all():
+        detached = x.detach()
+        finite = torch.isfinite(detached)
+        if finite.any():
+            lo = detached[finite].min().item()
+            hi = detached[finite].max().item()
+            msg = f"{name} contains NaN/Inf; finite range=[{lo:.4e}, {hi:.4e}]"
+        else:
+            msg = f"{name} contains NaN/Inf; no finite entries"
+        raise FloatingPointError(msg)
+
+
+def safe_mean(x: Tensor) -> float:
+    """Mean for diagnostics that stays finite when DropEdge removes all edges."""
+    if x.numel() == 0:
+        return 0.0
+    return x.detach().mean().item()
+
+
+def sanitize_features(x: Tensor) -> Tensor:
+    """Convert features to float and replace dataset-level NaN/Inf values."""
+    x = x.float()
+    return torch.nan_to_num(x, nan=0.0, posinf=1.0, neginf=-1.0)
+
+
 def cross_entropy_with_label_smoothing(logits: Tensor, target: Tensor, smoothing: float = 0.0) -> Tensor:
+    if logits.numel() == 0 or target.numel() == 0:
+        raise ValueError("training mask selected zero nodes; cannot compute cross entropy")
+    if not 0.0 <= smoothing < 1.0:
+        raise ValueError("label smoothing must satisfy 0 <= smoothing < 1")
+    assert_finite("masked logits before CE", logits)
+
     if smoothing <= 0.0:
         return F.cross_entropy(logits, target)
     num_classes = logits.size(-1)
+    if num_classes <= 1:
+        return F.cross_entropy(logits, target)
     log_probs = F.log_softmax(logits, dim=-1)
     with torch.no_grad():
         true_dist = torch.zeros_like(log_probs)
@@ -70,9 +106,13 @@ def cross_entropy_with_label_smoothing(logits: Tensor, target: Tensor, smoothing
 
 def dropedge(edge_index: Tensor, p: float, training: bool) -> Tensor:
     """Simple edge dropout compatible with the attached training style."""
-    if p <= 0.0 or not training:
+    if p <= 0.0 or not training or edge_index.numel() == 0:
         return edge_index
-    keep = torch.rand(edge_index.size(1), device=edge_index.device) > p
+    if not 0.0 <= p < 1.0:
+        raise ValueError("dropedge must satisfy 0 <= p < 1")
+    src, dst = edge_index
+    self_loop = src == dst
+    keep = (torch.rand(edge_index.size(1), device=edge_index.device) > p) | self_loop
     return edge_index[:, keep]
 
 
@@ -256,13 +296,12 @@ class GARCLayer(nn.Module):
         zeta_src = zeta[src]  # [E, P]
         zeta_dst = zeta[dst]  # [E, P]
 
-        # Virtual coating z_c = sqrt(z_j z_i) and balanced reflection rho.
-        z_src = torch.exp(zeta_src)
-        z_dst = torch.exp(zeta_dst)
-        z_c = torch.sqrt(torch.clamp(z_src * z_dst, min=self.eps))
-        rho = (z_src - z_c) / (z_src + z_c + self.eps)
-
+        # Virtual coating z_c=sqrt(z_j z_i) implies
+        #   rho = (z_j - z_c) / (z_j + z_c)
+        #       = -tanh((log z_i - log z_j) / 4).
+        # Computing rho directly from the log-ratio avoids exp overflow and Inf-Inf.
         kappa = zeta_dst - zeta_src
+        rho = -torch.tanh(0.25 * kappa)
         d = torch.abs(kappa)
 
         if self.fixed_quarter:
@@ -284,7 +323,14 @@ class GARCLayer(nn.Module):
 
         chi = 2.0 * rho * sin_delta / (1.0 + rho2 + self.eps)
         chi = torch.clamp(chi, min=-1.0, max=1.0)
-        alpha_c = torch.sqrt(torch.clamp(bar_r.pow(2) + chi.pow(2), min=0.0))
+
+        # sqrt(x) has an infinite derivative at x=0.  Self-loops have
+        # kappa=rho=bar_r=chi=0, so the original sqrt(bar_r^2+chi^2) can
+        # produce NaN gradients even though the forward loss is finite.
+        # The shifted safe norm preserves alpha_c=0 at exact zero.
+        alpha_sq = bar_r.pow(2) + chi.pow(2)
+        sqrt_eps = math.sqrt(self.eps)
+        alpha_c = torch.sqrt(alpha_sq + self.eps) - sqrt_eps
         alpha_c = torch.clamp(alpha_c, min=0.0, max=math.sqrt(2.0))
 
         # Participation gate q.
@@ -300,10 +346,10 @@ class GARCLayer(nn.Module):
             q = torch.sigmoid(g_u + g_v + d * self.a_q.unsqueeze(0) + self.b_q.unsqueeze(0))
 
         self.last_coefficients = {
-            "q_mean": q.detach().mean().item(),
-            "omega_mean": omega.detach().mean().item(),
-            "alpha_c_mean": alpha_c.detach().mean().item(),
-            "d_mean": d.detach().mean().item(),
+            "q_mean": safe_mean(q),
+            "omega_mean": safe_mean(omega),
+            "alpha_c_mean": safe_mean(alpha_c),
+            "d_mean": safe_mean(d),
         }
         return q, omega, alpha_c, d
 
@@ -552,6 +598,15 @@ def main() -> None:
     if not args.no_self_loops:
         data.edge_index, _ = add_remaining_self_loops(data.edge_index, num_nodes=data.num_nodes)
     data.edge_index = data.edge_index.to(device)
+    data.x = sanitize_features(data.x).to(device)
+    data.y = data.y.long().to(device)
+    data.train_mask = data.train_mask.bool().to(device)
+    data.val_mask = data.val_mask.bool().to(device)
+    data.test_mask = data.test_mask.bool().to(device)
+    if data.train_mask.sum().item() == 0:
+        raise ValueError("train_mask is empty after split selection")
+    if data.y[data.train_mask].min().item() < 0 or data.y[data.train_mask].max().item() >= dataset.num_classes:
+        raise ValueError("training labels are outside [0, num_classes)")
 
     model = GARCNet(
         in_dim=dataset.num_node_features,
@@ -595,6 +650,7 @@ def main() -> None:
 
         train_edge_index = dropedge(data.edge_index, args.dropedge, training=True)
         logits = model(data.x, train_edge_index)
+        assert_finite("logits", logits)
         ce = cross_entropy_with_label_smoothing(
             logits[data.train_mask],
             data.y[data.train_mask],
@@ -609,13 +665,37 @@ def main() -> None:
         loss = ce + args.lambda_imp * l_imp + args.lambda_ac * l_ac
 
         if not torch.isfinite(loss):
-            print(f"[warn] non-finite loss at epoch {epoch}; skipping")
-            continue
+            diag = model.diagnostics()
+            raise FloatingPointError(
+                f"non-finite loss at epoch {epoch}: "
+                f"ce={ce.item()} imp={l_imp.item()} ac={l_ac.item()} diag={diag}"
+            )
 
         loss.backward()
         if args.grad_clip > 0:
-            torch.nn.utils.clip_grad_norm_(model.parameters(), max_norm=args.grad_clip)
+            grad_norm = torch.nn.utils.clip_grad_norm_(
+                model.parameters(), max_norm=args.grad_clip, error_if_nonfinite=False
+            )
+            if not torch.isfinite(grad_norm):
+                optimizer.zero_grad(set_to_none=True)
+                diag = model.diagnostics()
+                raise FloatingPointError(
+                    f"non-finite gradient at epoch {epoch}; grad_norm={grad_norm.item()} diag={diag}"
+                )
+        else:
+            grad_norm_sq = None
+            for param in model.parameters():
+                if param.grad is not None:
+                    g = param.grad.detach()
+                    if not torch.isfinite(g).all():
+                        raise FloatingPointError(f"non-finite gradient at epoch {epoch}")
+                    term = g.norm(2).pow(2)
+                    grad_norm_sq = term if grad_norm_sq is None else grad_norm_sq + term
+            grad_norm = torch.sqrt(grad_norm_sq) if grad_norm_sq is not None else loss.new_tensor(0.0)
         optimizer.step()
+        for name, param in model.named_parameters():
+            if not torch.isfinite(param).all():
+                raise FloatingPointError(f"parameter {name} became non-finite after epoch {epoch}")
         if scheduler is not None:
             scheduler.step()
 
