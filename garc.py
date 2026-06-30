@@ -844,10 +844,20 @@ def build_homophily_aux_models(args: argparse.Namespace, in_dim: int, hidden_dim
                 dropout=args.homo_sign_dropout,
                 layers=args.homo_sign_layers,
             )
+        elif name == 'mlp':
+            # Feature-only head.  It is cheap and often helps Citeseer, where
+            # graph smoothing can oversmooth isolated or weakly connected nodes.
+            models[name] = HomoCachedMLPNet(
+                in_dim=in_dim,
+                hidden_dim=args.homo_hidden,
+                num_classes=num_classes,
+                dropout=args.homo_mlp_dropout,
+                layers=args.homo_mlp_layers,
+            )
         elif name in ('none', 'off'):
             continue
         else:
-            raise ValueError(f"unknown --homo_aux_models entry: {name!r}; use appnp,gcn,sgc,sign")
+            raise ValueError(f"unknown --homo_aux_models entry: {name!r}; use appnp,gcn,sgc,sign,mlp")
     return models
 
 @torch.no_grad()
@@ -970,6 +980,122 @@ def _candidate_stats(name: str, scores: Tensor, data) -> tuple:
     )
 
 
+
+def _simplex_weight_grid(n: int, step: float, max_candidates: int) -> list:
+    """Small deterministic simplex grid for validation-selected logit stacking."""
+    n = max(1, int(n))
+    if n == 1:
+        return [[1.0]]
+    step = min(max(float(step), 1e-3), 1.0)
+    levels = max(1, int(round(1.0 / step)))
+    max_candidates = max(1, int(max_candidates))
+    weights = []
+
+    def rec(prefix, remaining, slots):
+        if len(weights) >= max_candidates:
+            return
+        if slots == 1:
+            counts = prefix + [remaining]
+            # Keep only true ensembles; single-head cases are already evaluated.
+            if sum(1 for c in counts if c > 0) >= 2:
+                weights.append([float(c) / float(levels) for c in counts])
+            return
+        for c in range(remaining + 1):
+            rec(prefix + [c], remaining - c, slots - 1)
+            if len(weights) >= max_candidates:
+                return
+
+    rec([], levels, n)
+    # Prefer less sparse, smoother averages first when the candidate cap is hit.
+    weights.sort(key=lambda ws: (-sum(1 for w in ws if w > 0), max(ws)))
+    return weights[:max_candidates]
+
+
+@torch.no_grad()
+def _add_stacked_ensemble_candidates(
+    base_candidates: list,
+    logits_by_name: dict,
+    data,
+    args: argparse.Namespace,
+) -> None:
+    """Append Planetoid-only validation-stacked head ensembles.
+
+    The existing code already tries raw heads and pairwise raw+aux ensembles.  This
+    helper adds small multi-head logit/probability/PoE ensembles, selected only by
+    validation accuracy.  It is called only from the homophily evaluation path.
+    """
+    if getattr(args, 'homo_stack', 'auto') == 'off' or len(logits_by_name) < 2:
+        return
+
+    max_heads = max(2, int(getattr(args, 'homo_stack_max_heads', 4)))
+    step = float(getattr(args, 'homo_stack_step', 0.25))
+    max_candidates = max(1, int(getattr(args, 'homo_stack_max_candidates', 512)))
+    modes = parse_name_list(getattr(args, 'homo_stack_modes', 'logit,prob,poe'), ('logit', 'prob', 'poe'))
+
+    # Rank heads by validation, then train accuracy.  The test mask is not used.
+    head_items = []
+    for name, logits in logits_by_name.items():
+        train_acc = _acc_from_scores(logits, data.y, data.train_mask)
+        val_acc = _acc_from_scores(logits, data.y, data.val_mask)
+        head_items.append((val_acc, train_acc, name, logits))
+    head_items.sort(key=lambda item: (item[0], item[1], item[2]), reverse=True)
+    head_items = head_items[:max_heads]
+    if len(head_items) < 2:
+        return
+
+    names = [item[2] for item in head_items]
+    logits_list = [item[3] for item in head_items]
+    probs_list = [torch.softmax(logits, dim=-1) for logits in logits_list]
+    log_probs_list = [torch.log_softmax(logits, dim=-1) for logits in logits_list]
+
+    for weights in _simplex_weight_grid(len(head_items), step=step, max_candidates=max_candidates):
+        active = [(name, w) for name, w in zip(names, weights) if w > 1e-12]
+        if len(active) < 2:
+            continue
+        weight_tag = '+'.join([f"{name}{w:.2g}" for name, w in active])
+        if 'logit' in modes:
+            stacked = None
+            for w, logits in zip(weights, logits_list):
+                if w <= 0:
+                    continue
+                term = logits * float(w)
+                stacked = term if stacked is None else stacked + term
+            if stacked is not None:
+                base_candidates.append(_candidate_stats(f"stack:logit:{weight_tag}", stacked, data))
+        if 'prob' in modes:
+            stacked_prob = None
+            for w, probs in zip(weights, probs_list):
+                if w <= 0:
+                    continue
+                term = probs * float(w)
+                stacked_prob = term if stacked_prob is None else stacked_prob + term
+            if stacked_prob is not None:
+                base_candidates.append(_candidate_stats(f"stack:prob:{weight_tag}", normalize_probability_rows(stacked_prob), data))
+        if 'poe' in modes:
+            stacked_log_prob = None
+            for w, log_probs in zip(weights, log_probs_list):
+                if w <= 0:
+                    continue
+                term = log_probs * float(w)
+                stacked_log_prob = term if stacked_log_prob is None else stacked_log_prob + term
+            if stacked_log_prob is not None:
+                base_candidates.append(_candidate_stats(f"stack:poe:{weight_tag}", torch.softmax(stacked_log_prob, dim=-1), data))
+
+    # Per-node confidence-weighted probability ensembles.  These are useful when
+    # different heads dominate different graph regions.
+    conf_temps = parse_float_grid(getattr(args, 'homo_stack_conf_temps', '0.05,0.10,0.20'), (0.05, 0.10, 0.20))
+    if conf_temps and len(probs_list) >= 2:
+        probs = torch.stack(probs_list, dim=0)  # [H, N, C]
+        eps = 1e-12
+        entropy = -(probs.clamp_min(eps) * probs.clamp_min(eps).log()).sum(dim=-1)
+        max_entropy = math.log(max(2, probs.size(-1)))
+        confidence = 1.0 - entropy / max_entropy
+        for tau in conf_temps:
+            tau = max(float(tau), 1e-6)
+            node_w = torch.softmax(confidence / tau, dim=0)  # [H, N]
+            mixed = (node_w.unsqueeze(-1) * probs).sum(dim=0)
+            base_candidates.append(_candidate_stats(f"stack:confprob:t{tau:g}", normalize_probability_rows(mixed), data))
+
 @torch.no_grad()
 def select_homophily_candidate(
     logits_by_name: dict,
@@ -1033,6 +1159,12 @@ def select_homophily_candidate(
                         continue
                     probs = torch.softmax(ens_logits / float(temp), dim=-1)
                     base_candidates.append(_candidate_stats(f"ens:auxmean:w{w:g}:T{temp:g}", probs, data))
+
+    # Multi-head stacking is deliberately final-only by default because it adds
+    # many validation candidates.  Final snapshot/soup/MC evaluation toggles the
+    # private flag below; ordinary training-time eval remains fast.
+    if full_post and getattr(args, '_homo_stack_now', False):
+        _add_stacked_ensemble_candidates(base_candidates, logits_by_name, data, args)
 
     # Start with the best non-postprocessed candidate.
     best = max(base_candidates, key=lambda item: (item[3], item[2]))
@@ -1290,9 +1422,17 @@ def parse_args() -> argparse.Namespace:
     parser.add_argument('--homo_sign_hops', type=int, default=2, help='SIGN concat powers when sign head is enabled')
     parser.add_argument('--homo_sign_layers', type=int, default=2)
     parser.add_argument('--homo_sign_dropout', type=float, default=0.5)
+    parser.add_argument('--homo_mlp_layers', type=int, default=2, help='feature-only Planetoid MLP auxiliary layers')
+    parser.add_argument('--homo_mlp_dropout', type=float, default=-1.0)
 
     parser.add_argument('--homo_eval_temps', type=str, default='0.5,0.7,1.0,1.5')
     parser.add_argument('--homo_ens_weights', type=str, default='0.25,0.50,0.75')
+    parser.add_argument('--homo_stack', type=str, default='auto', choices=['auto', 'off'], help='validation-selected multi-head logit/probability stacking')
+    parser.add_argument('--homo_stack_max_heads', type=int, default=4)
+    parser.add_argument('--homo_stack_step', type=float, default=0.25)
+    parser.add_argument('--homo_stack_max_candidates', type=int, default=512)
+    parser.add_argument('--homo_stack_modes', type=str, default='logit,prob,poe')
+    parser.add_argument('--homo_stack_conf_temps', type=str, default='0.05,0.10,0.20')
     parser.add_argument('--homo_post_topk', type=int, default=1)
     parser.add_argument('--homo_full_eval_every', type=int, default=5, help='run expensive LP/C&S grids every k evals; base candidates are evaluated every eval')
 
@@ -1324,6 +1464,19 @@ def parse_args() -> argparse.Namespace:
     parser.add_argument('--homo_prior_loss_temp', type=float, default=1.0)
     parser.add_argument('--homo_prior_aux_weight', type=float, default=0.75, help='blend aux mean into logits used for prior loss')
 
+    # Planetoid-only post-training pseudo-label refinement.  This runs after the
+    # normal best/soup/EMA selection, starting from the selected checkpoint, and
+    # validation-selects refined candidates against the unrefined checkpoint.
+    parser.add_argument('--homo_refine', type=str, default='auto', choices=['auto', 'off'], help='post-training Planetoid-only pseudo-label fine-tuning')
+    parser.add_argument('--homo_refine_epochs', type=int, default=-1, help='auto if negative')
+    parser.add_argument('--homo_refine_lr_scale', type=float, default=-1.0, help='scale main/homo learning rates during refinement')
+    parser.add_argument('--homo_refine_weight', type=float, default=-1.0, help='pseudo-label CE weight during refinement; auto if negative')
+    parser.add_argument('--homo_refine_conf', type=str, default='auto', help='comma-separated pseudo-label confidence thresholds or auto')
+    parser.add_argument('--homo_refine_max_per_class', type=int, default=-1, help='max pseudo nodes per class; auto if negative')
+    parser.add_argument('--homo_refine_min_nodes', type=int, default=-1, help='skip a threshold if fewer pseudo nodes are selected; auto if negative')
+    parser.add_argument('--homo_refine_scope', type=str, default='head', choices=['head', 'full'], help='head=freeze GARC body and tune classifier/aux heads; full=tune all')
+    parser.add_argument('--homo_refine_include_eval', action='store_true', help='allow val/test nodes to receive pseudo-label loss; off keeps validation clean')
+
     parser.add_argument('--homo_pseudo', type=str, default='off', choices=['auto', 'off'], help='validation-selected pseudo-label propagation candidates')
     parser.add_argument('--homo_pseudo_conf', type=str, default='0.90,0.95,0.98')
     parser.add_argument('--homo_pseudo_steps', type=str, default='10,20,50')
@@ -1344,6 +1497,12 @@ def parse_args() -> argparse.Namespace:
     parser.add_argument('--homo_snapshot_topk', type=int, default=5, help='number of high-validation checkpoints kept on CPU')
     parser.add_argument('--homo_soup_max_k', type=int, default=5, help='maximum number of checkpoints averaged for final soup candidates')
     parser.add_argument('--homo_soup_val_temp', type=float, default=0.01, help='validation-accuracy temperature for weighted soup')
+
+    # Final-only MC dropout evaluation.  It averages stochastic forward passes
+    # after training, so it does not slow the optimizer loop or alter training.
+    parser.add_argument('--homo_mc_dropout', type=str, default='auto', choices=['auto', 'off'], help='final Planetoid-only MC-dropout candidate evaluation')
+    parser.add_argument('--homo_mc_samples', type=int, default=-1, help='auto if negative')
+    parser.add_argument('--homo_mc_topk', type=int, default=3, help='number of final deterministic states to MC-evaluate')
     return parser.parse_args()
 
 
@@ -1361,6 +1520,8 @@ def apply_homophily_profile(args: argparse.Namespace) -> None:
             args.homo_weight_decay = 5e-4
         if args.homo_sgc_steps < 0:
             args.homo_sgc_steps = 2
+        if args.homo_mlp_dropout < 0:
+            args.homo_mlp_dropout = 0.6
         if args.homo_prior_loss_weight < 0:
             args.homo_prior_loss_weight = 0.0
         if args.homo_prior_loss_conf < 0:
@@ -1377,6 +1538,27 @@ def apply_homophily_profile(args: argparse.Namespace) -> None:
         args.homo_snapshot_topk = max(0, int(args.homo_snapshot_topk))
         args.homo_soup_max_k = max(0, int(args.homo_soup_max_k))
         args.homo_soup_val_temp = max(float(args.homo_soup_val_temp), 1e-6)
+        args.homo_stack_max_heads = max(2, int(args.homo_stack_max_heads))
+        args.homo_stack_step = min(max(float(args.homo_stack_step), 1e-3), 1.0)
+        args.homo_stack_max_candidates = max(1, int(args.homo_stack_max_candidates))
+        if args.homo_mc_samples < 0:
+            args.homo_mc_samples = 16
+        args.homo_mc_samples = max(1, int(args.homo_mc_samples))
+        args.homo_mc_topk = max(0, int(args.homo_mc_topk))
+        if args.homo_refine == 'auto':
+            args.homo_refine = 'off'
+        if args.homo_refine_epochs < 0:
+            args.homo_refine_epochs = 0
+        if args.homo_refine_lr_scale < 0:
+            args.homo_refine_lr_scale = 0.3
+        if args.homo_refine_weight < 0:
+            args.homo_refine_weight = 0.0
+        if args.homo_refine_conf == 'auto':
+            args.homo_refine_conf = '0.95'
+        if args.homo_refine_max_per_class < 0:
+            args.homo_refine_max_per_class = 0
+        if args.homo_refine_min_nodes < 0:
+            args.homo_refine_min_nodes = 0
         return
 
     profile = args.homo_profile
@@ -1393,6 +1575,8 @@ def apply_homophily_profile(args: argparse.Namespace) -> None:
             args.homo_weight_decay = 5e-4
         if args.homo_sgc_steps < 0:
             args.homo_sgc_steps = 2
+        if args.homo_mlp_dropout < 0:
+            args.homo_mlp_dropout = 0.6
         if args.homo_prior_loss_weight < 0:
             args.homo_prior_loss_weight = 0.0
         if args.homo_prior_loss_conf < 0:
@@ -1409,6 +1593,27 @@ def apply_homophily_profile(args: argparse.Namespace) -> None:
         args.homo_snapshot_topk = max(0, int(args.homo_snapshot_topk))
         args.homo_soup_max_k = max(0, int(args.homo_soup_max_k))
         args.homo_soup_val_temp = max(float(args.homo_soup_val_temp), 1e-6)
+        args.homo_stack_max_heads = max(2, int(args.homo_stack_max_heads))
+        args.homo_stack_step = min(max(float(args.homo_stack_step), 1e-3), 1.0)
+        args.homo_stack_max_candidates = max(1, int(args.homo_stack_max_candidates))
+        if args.homo_mc_samples < 0:
+            args.homo_mc_samples = 16
+        args.homo_mc_samples = max(1, int(args.homo_mc_samples))
+        args.homo_mc_topk = max(0, int(args.homo_mc_topk))
+        if args.homo_refine == 'auto':
+            args.homo_refine = 'off'
+        if args.homo_refine_epochs < 0:
+            args.homo_refine_epochs = 0
+        if args.homo_refine_lr_scale < 0:
+            args.homo_refine_lr_scale = 0.3
+        if args.homo_refine_weight < 0:
+            args.homo_refine_weight = 0.0
+        if args.homo_refine_conf == 'auto':
+            args.homo_refine_conf = '0.95'
+        if args.homo_refine_max_per_class < 0:
+            args.homo_refine_max_per_class = 0
+        if args.homo_refine_min_nodes < 0:
+            args.homo_refine_min_nodes = 0
         return
 
     # The default profile keeps the previous APPNP/GCN auxiliary path and adds a
@@ -1417,28 +1622,44 @@ def apply_homophily_profile(args: argparse.Namespace) -> None:
     # slower end-to-end.  Use --homo_profile fast for appnp,sgc only or
     # --homo_profile none for the previous appnp,gcn setting.
     if args.homo_aux_models == 'auto':
-        args.homo_aux_models = 'appnp,gcn,sgc'
+        # Cora/Citeseer get a cheap feature-only MLP in addition to low-pass
+        # heads; Pubmed keeps the previous graph-focused trio by default.
+        args.homo_aux_models = 'appnp,gcn,sgc,mlp' if args.data in (0, 1) else 'appnp,gcn,sgc'
 
     if args.data == 0:      # Cora
         hidden, dropout, wd = 64, 0.60, 5e-4
         sgc_steps = 2
+        mlp_dropout = 0.65
         prior_w, prior_conf, prior_steps, prior_alpha = 0.035, 0.70, 20, 0.10
         ema_decay, ema_start = 0.995, 50
-    elif args.data == 1:    # Citeseer: slightly stronger low-pass bias.
+        mc_samples = 16
+        refine_epochs, refine_lr_scale, refine_w = 45, 0.35, 0.35
+        refine_conf, refine_max_pc, refine_min_nodes = '0.90,0.95', 120, 40
+    elif args.data == 1:    # Citeseer: slightly stronger low-pass bias plus feature-only rescue.
         hidden, dropout, wd = 96, 0.65, 1e-3
         sgc_steps = 3
+        mlp_dropout = 0.70
         prior_w, prior_conf, prior_steps, prior_alpha = 0.080, 0.55, 50, 0.10
         # Citeseer is usually noisier; a slightly shorter EMA memory is more responsive.
         ema_decay, ema_start = 0.990, 80
+        mc_samples = 24
+        refine_epochs, refine_lr_scale, refine_w = 70, 0.40, 0.45
+        refine_conf, refine_max_pc, refine_min_nodes = '0.80,0.85,0.90', 100, 50
     else:                   # Pubmed
         hidden, dropout, wd = 64, 0.50, 5e-4
         sgc_steps = 2
+        mlp_dropout = 0.55
         prior_w, prior_conf, prior_steps, prior_alpha = 0.040, 0.65, 20, 0.10
         ema_decay, ema_start = 0.995, 100
+        mc_samples = 16
+        refine_epochs, refine_lr_scale, refine_w = 35, 0.30, 0.25
+        refine_conf, refine_max_pc, refine_min_nodes = '0.90,0.95', 200, 80
 
     if profile == 'fast':
         # Less postprocessing and no per-epoch GCN auxiliary head.
-        if args.homo_aux_models == 'appnp,gcn,sgc':
+        if args.homo_aux_models == 'appnp,gcn,sgc,mlp':
+            args.homo_aux_models = 'appnp,sgc,mlp'
+        elif args.homo_aux_models == 'appnp,gcn,sgc':
             args.homo_aux_models = 'appnp,sgc'
         args.homo_cs = 'off'
         args.homo_pred_smooth_steps = '4,8'
@@ -1446,16 +1667,23 @@ def apply_homophily_profile(args: argparse.Namespace) -> None:
         args.homo_full_eval_every = max(args.homo_full_eval_every, 10)
         prior_w *= 0.75
         ema_decay = min(ema_decay, 0.992)
+        refine_epochs = max(10, int(round(refine_epochs * 0.6)))
+        refine_w *= 0.75
     elif profile == 'strong':
         # Explore one extra cached SIGN view.  This is heavier but can squeeze a
         # bit more accuracy on Cora/Citeseer.
-        if args.homo_aux_models == 'appnp,gcn,sgc':
-            args.homo_aux_models = 'appnp,gcn,sgc,sign'
-        elif args.homo_aux_models == 'appnp,sgc':
-            args.homo_aux_models = 'appnp,sgc,sign'
+        names = list(parse_name_list(args.homo_aux_models, tuple()))
+        if 'sign' not in names:
+            names.append('sign')
+        args.homo_aux_models = ','.join(names)
         args.homo_post_topk = max(args.homo_post_topk, 2)
         prior_w *= 1.25
         ema_decay = max(ema_decay, 0.996)
+        mc_samples = max(mc_samples, 24)
+        refine_epochs = max(refine_epochs, int(round(refine_epochs * 1.25)))
+        refine_w *= 1.15
+        if args.data == 1 and refine_conf == '0.80,0.85,0.90':
+            refine_conf = '0.75,0.80,0.85,0.90'
 
     if args.homo_hidden < 0:
         args.homo_hidden = hidden
@@ -1467,6 +1695,8 @@ def apply_homophily_profile(args: argparse.Namespace) -> None:
         args.homo_weight_decay = wd
     if args.homo_sgc_steps < 0:
         args.homo_sgc_steps = sgc_steps
+    if args.homo_mlp_dropout < 0:
+        args.homo_mlp_dropout = mlp_dropout
     if args.homo_prior_loss_weight < 0:
         args.homo_prior_loss_weight = prior_w
     if args.homo_prior_loss_conf < 0:
@@ -1479,6 +1709,18 @@ def apply_homophily_profile(args: argparse.Namespace) -> None:
         args.homo_ema_decay = ema_decay
     if args.homo_ema_start < 0:
         args.homo_ema_start = ema_start
+    if args.homo_refine_epochs < 0:
+        args.homo_refine_epochs = refine_epochs
+    if args.homo_refine_lr_scale < 0:
+        args.homo_refine_lr_scale = refine_lr_scale
+    if args.homo_refine_weight < 0:
+        args.homo_refine_weight = refine_w
+    if args.homo_refine_conf == 'auto':
+        args.homo_refine_conf = refine_conf
+    if args.homo_refine_max_per_class < 0:
+        args.homo_refine_max_per_class = refine_max_pc
+    if args.homo_refine_min_nodes < 0:
+        args.homo_refine_min_nodes = refine_min_nodes
 
     args.homo_full_eval_every = max(1, int(args.homo_full_eval_every))
     args.homo_post_topk = max(1, int(args.homo_post_topk))
@@ -1488,6 +1730,18 @@ def apply_homophily_profile(args: argparse.Namespace) -> None:
     args.homo_snapshot_topk = max(0, int(args.homo_snapshot_topk))
     args.homo_soup_max_k = max(0, int(args.homo_soup_max_k))
     args.homo_soup_val_temp = max(float(args.homo_soup_val_temp), 1e-6)
+    args.homo_stack_max_heads = max(2, int(args.homo_stack_max_heads))
+    args.homo_stack_step = min(max(float(args.homo_stack_step), 1e-3), 1.0)
+    args.homo_stack_max_candidates = max(1, int(args.homo_stack_max_candidates))
+    if args.homo_mc_samples < 0:
+        args.homo_mc_samples = mc_samples
+    args.homo_mc_samples = max(1, int(args.homo_mc_samples))
+    args.homo_mc_topk = max(0, int(args.homo_mc_topk))
+    args.homo_refine_epochs = max(0, int(args.homo_refine_epochs))
+    args.homo_refine_lr_scale = max(float(args.homo_refine_lr_scale), 1e-4)
+    args.homo_refine_weight = max(float(args.homo_refine_weight), 0.0)
+    args.homo_refine_max_per_class = max(0, int(args.homo_refine_max_per_class))
+    args.homo_refine_min_nodes = max(0, int(args.homo_refine_min_nodes))
 
 
 def _finite_check_parameters(module: nn.Module, prefix: str) -> None:
@@ -1659,18 +1913,23 @@ def _evaluate_state_as_candidate(
     num_classes: int,
     hom_priors: Optional[list],
 ) -> dict:
-    train_acc, val_acc, test_acc, diag, choice = evaluate_shadow_state(
-        model=model,
-        data=data,
-        garc_state=garc_state,
-        homo_state=homo_state,
-        homo_models=homo_models,
-        norm_edge_weight=norm_edge_weight,
-        args=args,
-        num_classes=num_classes,
-        hom_priors=hom_priors,
-        full_post=True,
-    )
+    old_stack_flag = getattr(args, '_homo_stack_now', False)
+    args._homo_stack_now = (getattr(args, 'homo_stack', 'auto') != 'off')
+    try:
+        train_acc, val_acc, test_acc, diag, choice = evaluate_shadow_state(
+            model=model,
+            data=data,
+            garc_state=garc_state,
+            homo_state=homo_state,
+            homo_models=homo_models,
+            norm_edge_weight=norm_edge_weight,
+            args=args,
+            num_classes=num_classes,
+            hom_priors=hom_priors,
+            full_post=True,
+        )
+    finally:
+        args._homo_stack_now = old_stack_flag
     return {
         'name': str(name),
         'epochs': str(epochs),
@@ -1683,6 +1942,153 @@ def _evaluate_state_as_candidate(
         'homo': _clone_state_dict_cpu(homo_state),
     }
 
+
+
+@torch.no_grad()
+def evaluate_mc_dropout(
+    model: nn.Module,
+    data,
+    homo_models: Optional[nn.ModuleDict],
+    norm_edge_weight: Optional[Tensor],
+    args: argparse.Namespace,
+    num_classes: int,
+    hom_priors: Optional[list],
+    samples: int,
+) -> Tuple[float, float, float, dict, str]:
+    """Average stochastic dropout predictions and select the best homophily candidate.
+
+    This is used only as a final Planetoid candidate.  LayerNorm has no running
+    statistics, so temporarily enabling train mode only activates dropout.
+    """
+    samples = max(1, int(samples))
+    model_was_training = model.training
+    homo_modes = {}
+    if homo_models is not None:
+        homo_modes = {name: module.training for name, module in homo_models.items()}
+
+    try:
+        model.train()
+        if homo_models is not None:
+            homo_models.train()
+        accum = {}
+        for _ in range(samples):
+            garc_logits = model(data.x, data.edge_index)
+            accum['garc'] = garc_logits.detach() if 'garc' not in accum else accum['garc'] + garc_logits.detach()
+            use_homo_eval = (
+                is_planetoid_homophilic(args.data)
+                and args.homo_aux != 'off'
+                and homo_models is not None
+                and len(homo_models) > 0
+                and norm_edge_weight is not None
+            )
+            if use_homo_eval:
+                for name, aux_model in homo_models.items():
+                    aux_logits = forward_homophily_aux(name, aux_model, data, norm_edge_weight)
+                    accum[name] = aux_logits.detach() if name not in accum else accum[name] + aux_logits.detach()
+        logits_by_name = {name: logits / float(samples) for name, logits in accum.items()}
+    finally:
+        model.train(model_was_training)
+        if homo_models is not None:
+            for name, module in homo_models.items():
+                module.train(homo_modes.get(name, False))
+
+    if len(logits_by_name) > 1:
+        return select_homophily_candidate(
+            logits_by_name=logits_by_name,
+            data=data,
+            num_classes=int(num_classes),
+            edge_weight=norm_edge_weight,
+            args=args,
+            hom_priors=hom_priors,
+            full_post=True,
+        )
+
+    logits = logits_by_name['garc']
+    train_acc = accuracy(logits, data.y, data.train_mask)
+    val_acc = accuracy(logits, data.y, data.val_mask)
+    test_acc = accuracy(logits, data.y, data.test_mask)
+    return train_acc, val_acc, test_acc, {'raw_val': val_acc, 'raw_test': test_acc}, f'garc+mc{samples}'
+
+
+@torch.no_grad()
+def evaluate_mc_shadow_state(
+    model: nn.Module,
+    data,
+    garc_state: dict,
+    homo_state: Optional[dict],
+    homo_models: Optional[nn.ModuleDict],
+    norm_edge_weight: Optional[Tensor],
+    args: argparse.Namespace,
+    num_classes: int,
+    hom_priors: Optional[list],
+    samples: int,
+) -> Tuple[float, float, float, dict, str]:
+    """Evaluate MC-dropout for a temporary checkpoint, then restore live weights."""
+    live_garc = _clone_state_dict_from_module(model)
+    live_homo = _clone_state_dict_from_module(homo_models) if homo_models is not None and len(homo_models) > 0 else None
+    try:
+        model.load_state_dict(garc_state)
+        if homo_state is not None and homo_models is not None and len(homo_models) > 0:
+            homo_models.load_state_dict(homo_state)
+        return evaluate_mc_dropout(
+            model=model,
+            data=data,
+            homo_models=homo_models,
+            norm_edge_weight=norm_edge_weight,
+            args=args,
+            num_classes=num_classes,
+            hom_priors=hom_priors,
+            samples=samples,
+        )
+    finally:
+        model.load_state_dict(live_garc)
+        if live_homo is not None and homo_models is not None and len(homo_models) > 0:
+            homo_models.load_state_dict(live_homo)
+
+
+@torch.no_grad()
+def _evaluate_state_as_mc_candidate(
+    name: str,
+    epochs: str,
+    garc_state: dict,
+    homo_state: Optional[dict],
+    model: nn.Module,
+    data,
+    homo_models: Optional[nn.ModuleDict],
+    norm_edge_weight: Optional[Tensor],
+    args: argparse.Namespace,
+    num_classes: int,
+    hom_priors: Optional[list],
+) -> dict:
+    samples = max(1, int(args.homo_mc_samples))
+    old_stack_flag = getattr(args, '_homo_stack_now', False)
+    args._homo_stack_now = (getattr(args, 'homo_stack', 'auto') != 'off')
+    try:
+        train_acc, val_acc, test_acc, diag, choice = evaluate_mc_shadow_state(
+            model=model,
+            data=data,
+            garc_state=garc_state,
+            homo_state=homo_state,
+            homo_models=homo_models,
+            norm_edge_weight=norm_edge_weight,
+            args=args,
+            num_classes=num_classes,
+            hom_priors=hom_priors,
+            samples=samples,
+        )
+    finally:
+        args._homo_stack_now = old_stack_flag
+    return {
+        'name': f"{name}+mc{samples}",
+        'epochs': str(epochs),
+        'train': float(train_acc),
+        'val': float(val_acc),
+        'test': float(test_acc),
+        'diag': diag,
+        'choice': f"mc:{choice}",
+        'garc': _clone_state_dict_cpu(garc_state),
+        'homo': _clone_state_dict_cpu(homo_state),
+    }
 
 @torch.no_grad()
 def evaluate_snapshot_soup_candidates(
@@ -1782,8 +2188,361 @@ def evaluate_snapshot_soup_candidates(
                 num_classes=num_classes,
                 hom_priors=hom_priors,
             ))
+
+    if args.homo_mc_dropout != 'off' and int(args.homo_mc_samples) > 1 and int(args.homo_mc_topk) > 0:
+        mc_sources = sorted(candidates, key=lambda item: (item['val'], item['train']), reverse=True)[:int(args.homo_mc_topk)]
+        for item in mc_sources:
+            candidates.append(_evaluate_state_as_mc_candidate(
+                name=item['name'],
+                epochs=item['epochs'],
+                garc_state=item['garc'],
+                homo_state=item.get('homo'),
+                model=model,
+                data=data,
+                homo_models=homo_models,
+                norm_edge_weight=norm_edge_weight,
+                args=args,
+                num_classes=num_classes,
+                hom_priors=hom_priors,
+            ))
     return candidates
 
+
+
+# -----------------------------------------------------------------------------
+# Planetoid-only post-training refinement
+# -----------------------------------------------------------------------------
+
+
+@torch.no_grad()
+def _homophily_logits_by_name(
+    model: nn.Module,
+    data,
+    homo_models: Optional[nn.ModuleDict],
+    norm_edge_weight: Optional[Tensor],
+    args: argparse.Namespace,
+) -> dict:
+    """Collect deterministic logits for GARC and Planetoid auxiliary heads."""
+    model.eval()
+    logits_by_name = {'garc': model(data.x, data.edge_index)}
+    if (
+        is_planetoid_homophilic(args.data)
+        and args.homo_aux != 'off'
+        and homo_models is not None
+        and len(homo_models) > 0
+        and norm_edge_weight is not None
+    ):
+        for name, aux_model in homo_models.items():
+            aux_model.eval()
+            logits_by_name[name] = forward_homophily_aux(name, aux_model, data, norm_edge_weight)
+    return logits_by_name
+
+
+@torch.no_grad()
+def _make_refine_teacher_probs(
+    logits_by_name: dict,
+    data,
+    hom_priors: Optional[list],
+    args: argparse.Namespace,
+) -> Tuple[Tensor, str, float]:
+    """Validation-select a probability teacher for pseudo-label refinement.
+
+    This intentionally uses only train/validation labels for selecting the teacher;
+    test labels are not part of the ranking key.  The teacher candidates are kept
+    much smaller than the full postprocess grid because they are used to create a
+    fixed pseudo-label set, not to report final accuracy directly.
+    """
+    candidates = []
+    for name, logits in logits_by_name.items():
+        candidates.append(_candidate_stats(f"teacher:{name}", torch.softmax(logits, dim=-1), data))
+
+    raw_logits = logits_by_name.get('garc')
+    aux_names = [name for name in logits_by_name.keys() if name != 'garc']
+    if raw_logits is not None and aux_names:
+        aux_mean = torch.stack([logits_by_name[name] for name in aux_names], dim=0).mean(dim=0)
+        for w in parse_float_grid(args.homo_ens_weights, (0.25, 0.50, 0.75)):
+            w = float(w)
+            if 0.0 <= w <= 1.0:
+                ens = (1.0 - w) * raw_logits + w * aux_mean
+                candidates.append(_candidate_stats(f"teacher:ens_auxmean:w{w:g}", torch.softmax(ens, dim=-1), data))
+
+    if hom_priors:
+        # LP priors can be very strong on Planetoid, but are not always reliable.
+        # Let validation decide whether the teacher should be model-based or prior-based.
+        model_best = max(candidates, key=lambda item: (item[3], item[2])) if candidates else None
+        base_probs = scores_to_probs(model_best[1]) if model_best is not None else None
+        for prior_name, prior in hom_priors:
+            candidates.append(_candidate_stats(f"teacher:{prior_name}", prior, data))
+            if base_probs is not None:
+                for blend in (0.20, 0.35, 0.50):
+                    mix = normalize_probability_rows((1.0 - blend) * base_probs + blend * prior)
+                    candidates.append(_candidate_stats(f"teacher:mix:{prior_name}:b{blend:g}", mix, data))
+
+    if not candidates:
+        raise ValueError("no teacher candidates were available for Planetoid refinement")
+    best = max(candidates, key=lambda item: (item[3], item[2]))
+    name, scores, _, val_acc, _ = best
+    return normalize_probability_rows(scores_to_probs(scores)), name, float(val_acc)
+
+
+@torch.no_grad()
+def _select_refine_pseudo_labels(
+    teacher_probs: Tensor,
+    data,
+    num_classes: int,
+    threshold: float,
+    max_per_class: int,
+    include_eval_nodes: bool,
+) -> Tuple[Tensor, Tensor, float]:
+    """Class-balanced confident pseudo-label selection.
+
+    By default validation/test nodes are excluded from the refinement loss.  They
+    can still be used as unlabeled nodes in the graph, but not as pseudo-label
+    supervision, keeping the validation mask available for candidate selection.
+    """
+    conf, pred = teacher_probs.max(dim=-1)
+    train_mask = data.train_mask.bool()
+    eligible = ~train_mask
+    if not include_eval_nodes:
+        eligible = eligible & (~data.val_mask.bool()) & (~data.test_mask.bool())
+
+    threshold = float(threshold)
+    max_per_class = max(0, int(max_per_class))
+    selected_chunks = []
+    for cls in range(int(num_classes)):
+        cls_mask = eligible & (pred == cls) & (conf >= threshold)
+        idx = torch.nonzero(cls_mask, as_tuple=False).view(-1)
+        if idx.numel() == 0:
+            continue
+        if max_per_class > 0 and idx.numel() > max_per_class:
+            order = torch.argsort(conf[idx], descending=True)[:max_per_class]
+            idx = idx[order]
+        selected_chunks.append(idx)
+
+    pseudo_mask = torch.zeros_like(train_mask, dtype=torch.bool)
+    if selected_chunks:
+        selected = torch.cat(selected_chunks, dim=0).unique()
+        pseudo_mask[selected] = True
+    pseudo_y = pred.detach()
+    avg_conf = conf[pseudo_mask].mean().item() if pseudo_mask.any() else 0.0
+    return pseudo_mask, pseudo_y, float(avg_conf)
+
+
+def _set_refine_trainable(model: nn.Module, homo_models: Optional[nn.ModuleDict], scope: str) -> list:
+    """Set requires_grad for refinement and return the original flags."""
+    saved = []
+    modules = [('garc', model)]
+    if homo_models is not None:
+        modules.append(('homo', homo_models))
+    for _, module in modules:
+        for param in module.parameters():
+            saved.append((param, param.requires_grad))
+            param.requires_grad_(False)
+
+    scope = str(scope).lower()
+    if scope == 'full':
+        for param, _ in saved:
+            param.requires_grad_(True)
+    else:
+        # Keep the learned GARC representation fixed and adapt only the final
+        # classifier plus the lightweight homophily heads.  This is faster and
+        # avoids the structural drift that hurt the previous graph/input edits.
+        for param in model.classifier.parameters():
+            param.requires_grad_(True)
+        if homo_models is not None:
+            for param in homo_models.parameters():
+                param.requires_grad_(True)
+    return saved
+
+
+def _restore_requires_grad(saved_flags: list) -> None:
+    for param, flag in saved_flags:
+        param.requires_grad_(flag)
+
+
+def _refine_param_groups(
+    model: nn.Module,
+    homo_models: Optional[nn.ModuleDict],
+    args: argparse.Namespace,
+) -> list:
+    main_params = [p for p in model.parameters() if p.requires_grad]
+    groups = []
+    if main_params:
+        groups.append({
+            'params': main_params,
+            'lr': args.lr * float(args.homo_refine_lr_scale),
+            'weight_decay': args.weight_decay,
+        })
+    if homo_models is not None and len(homo_models) > 0:
+        homo_params = [p for p in homo_models.parameters() if p.requires_grad]
+        if homo_params:
+            groups.append({
+                'params': homo_params,
+                'lr': args.homo_lr * float(args.homo_refine_lr_scale),
+                'weight_decay': args.homo_weight_decay,
+            })
+    return groups
+
+
+def run_homophily_post_refinement(
+    model: nn.Module,
+    data,
+    homo_models: Optional[nn.ModuleDict],
+    norm_edge_weight: Optional[Tensor],
+    args: argparse.Namespace,
+    num_classes: int,
+    hom_priors: Optional[list],
+) -> list:
+    """Try post-training pseudo-label refinement candidates for Planetoid only.
+
+    The routine starts from the currently loaded selected checkpoint, runs one or
+    more short fine-tunes on confident unlabeled nodes, and returns candidates
+    scored by validation accuracy.  The caller keeps the unrefined checkpoint if
+    every refined candidate is worse.
+    """
+    if (
+        args.homo_refine == 'off'
+        or not is_planetoid_homophilic(args.data)
+        or args.homo_aux == 'off'
+        or int(args.homo_refine_epochs) <= 0
+        or float(args.homo_refine_weight) <= 0.0
+        or norm_edge_weight is None
+    ):
+        return []
+
+    base_garc_state = _clone_state_dict_from_module(model)
+    base_homo_state = _clone_state_dict_from_module(homo_models) if homo_models is not None and len(homo_models) > 0 else None
+
+    logits_by_name = _homophily_logits_by_name(model, data, homo_models, norm_edge_weight, args)
+    teacher_probs, teacher_name, teacher_val = _make_refine_teacher_probs(logits_by_name, data, hom_priors, args)
+    thresholds = parse_float_grid(args.homo_refine_conf, (0.90,))
+    candidates = []
+
+    for threshold in thresholds:
+        pseudo_mask, pseudo_y, avg_conf = _select_refine_pseudo_labels(
+            teacher_probs=teacher_probs,
+            data=data,
+            num_classes=num_classes,
+            threshold=float(threshold),
+            max_per_class=args.homo_refine_max_per_class,
+            include_eval_nodes=args.homo_refine_include_eval,
+        )
+        pseudo_nodes = int(pseudo_mask.sum().item())
+        if pseudo_nodes < int(args.homo_refine_min_nodes):
+            print(
+                f"[homophily-refine] skip cf={float(threshold):g}: "
+                f"pseudo_nodes={pseudo_nodes} < min_nodes={args.homo_refine_min_nodes} "
+                f"teacher={teacher_name} teacher_val={teacher_val:.4f}"
+            )
+            continue
+
+        model.load_state_dict(base_garc_state)
+        if base_homo_state is not None and homo_models is not None and len(homo_models) > 0:
+            homo_models.load_state_dict(base_homo_state)
+
+        saved_flags = _set_refine_trainable(model, homo_models, args.homo_refine_scope)
+        try:
+            param_groups = _refine_param_groups(model, homo_models, args)
+            if not param_groups:
+                continue
+            refine_optimizer = torch.optim.AdamW(param_groups)
+
+            for _ in range(int(args.homo_refine_epochs)):
+                model.train()
+                if homo_models is not None:
+                    homo_models.train()
+                refine_optimizer.zero_grad(set_to_none=True)
+
+                logits = model(data.x, data.edge_index)
+                loss = cross_entropy_with_label_smoothing(
+                    logits[data.train_mask],
+                    data.y[data.train_mask],
+                    smoothing=args.label_smooth,
+                )
+                if pseudo_nodes > 0:
+                    loss = loss + float(args.homo_refine_weight) * F.cross_entropy(logits[pseudo_mask], pseudo_y[pseudo_mask])
+
+                aux_logits_list = []
+                if homo_models is not None and len(homo_models) > 0:
+                    aux_losses = []
+                    for aux_name, aux_model in homo_models.items():
+                        aux_logits = forward_homophily_aux(aux_name, aux_model, data, norm_edge_weight)
+                        aux_logits_list.append(aux_logits)
+                        aux_loss = cross_entropy_with_label_smoothing(
+                            aux_logits[data.train_mask],
+                            data.y[data.train_mask],
+                            smoothing=args.homo_label_smooth,
+                        )
+                        if pseudo_nodes > 0:
+                            aux_loss = aux_loss + float(args.homo_refine_weight) * F.cross_entropy(aux_logits[pseudo_mask], pseudo_y[pseudo_mask])
+                        aux_losses.append(aux_loss)
+                    if aux_losses and args.homo_aux_loss_weight > 0:
+                        loss = loss + 0.5 * float(args.homo_aux_loss_weight) * torch.stack(aux_losses).mean()
+                    if aux_logits_list and args.homo_ens_loss_weight > 0:
+                        aux_mean_logits = torch.stack(aux_logits_list, dim=0).mean(dim=0)
+                        w = float(args.homo_ens_train_weight)
+                        ens_logits = (1.0 - w) * logits + w * aux_mean_logits
+                        ens_loss = cross_entropy_with_label_smoothing(
+                            ens_logits[data.train_mask],
+                            data.y[data.train_mask],
+                            smoothing=max(args.label_smooth, args.homo_label_smooth),
+                        )
+                        if pseudo_nodes > 0:
+                            ens_loss = ens_loss + float(args.homo_refine_weight) * F.cross_entropy(ens_logits[pseudo_mask], pseudo_y[pseudo_mask])
+                        loss = loss + 0.5 * float(args.homo_ens_loss_weight) * ens_loss
+
+                if args.homo_refine_scope == 'full':
+                    l_imp, l_ac = model.regularization_terms(
+                        edge_index=data.edge_index,
+                        eta_range=args.eta_range,
+                        tau_cap=args.tau_cap,
+                        tau_kappa=args.tau_kappa,
+                    )
+                    loss = loss + args.lambda_imp * l_imp + args.lambda_ac * l_ac
+
+                if not torch.isfinite(loss):
+                    raise FloatingPointError(f"non-finite Planetoid refinement loss at threshold={threshold}")
+                loss.backward()
+                if args.grad_clip > 0:
+                    all_params = []
+                    for group in refine_optimizer.param_groups:
+                        all_params.extend(group['params'])
+                    torch.nn.utils.clip_grad_norm_(all_params, max_norm=args.grad_clip, error_if_nonfinite=True)
+                refine_optimizer.step()
+                _finite_check_parameters(model, 'garc_refine')
+                if homo_models is not None and len(homo_models) > 0:
+                    _finite_check_parameters(homo_models, 'homo_refine')
+
+        finally:
+            _restore_requires_grad(saved_flags)
+
+        refined_garc_state = _clone_state_dict_from_module(model)
+        refined_homo_state = _clone_state_dict_from_module(homo_models) if homo_models is not None and len(homo_models) > 0 else None
+        cand = _evaluate_state_as_candidate(
+            name=f"refine:cf{float(threshold):g}:n{pseudo_nodes}",
+            epochs=f"+{int(args.homo_refine_epochs)}",
+            garc_state=refined_garc_state,
+            homo_state=refined_homo_state,
+            model=model,
+            data=data,
+            homo_models=homo_models,
+            norm_edge_weight=norm_edge_weight,
+            args=args,
+            num_classes=num_classes,
+            hom_priors=hom_priors,
+        )
+        cand['choice'] = f"{cand['choice']}|teacher={teacher_name}|pconf={avg_conf:.3f}"
+        candidates.append(cand)
+        print(
+            f"[homophily-refine] cf={float(threshold):g} nodes={pseudo_nodes} "
+            f"avg_conf={avg_conf:.3f} teacher={teacher_name} teacher_val={teacher_val:.4f} "
+            f"-> val={cand['val']:.4f} test={cand['test']:.4f} choice={cand['choice']}"
+        )
+
+    model.load_state_dict(base_garc_state)
+    if base_homo_state is not None and homo_models is not None and len(homo_models) > 0:
+        homo_models.load_state_dict(base_homo_state)
+    return candidates
 
 def main() -> None:
     args = parse_args()
@@ -1868,7 +2627,9 @@ def main() -> None:
             f"pseudo={args.homo_pseudo}, full_eval_every={args.homo_full_eval_every}, "
             f"prior_loss_w={args.homo_prior_loss_weight:g}, "
             f"ema={args.homo_ema}, ema_decay={args.homo_ema_decay:g}, "
-            f"ema_start={args.homo_ema_start}, ema_eval_every={args.homo_ema_eval_every}"
+            f"ema_start={args.homo_ema_start}, ema_eval_every={args.homo_ema_eval_every}, "
+            f"stack={args.homo_stack}, mc={args.homo_mc_dropout}:{args.homo_mc_samples}, "
+            f"refine={args.homo_refine}:ep{args.homo_refine_epochs}:w{args.homo_refine_weight:g}:cf{args.homo_refine_conf}:scope{args.homo_refine_scope}"
         )
 
     hom_train_prior = None
@@ -1937,18 +2698,24 @@ def main() -> None:
         ens_loss_value = logits.new_tensor(0.0)
         prior_loss_value = logits.new_tensor(0.0)
         aux_logits_list = []
+        mix_aux_logits_list = []
         if use_homo and len(homo_models) > 0:
             aux_losses = []
             for aux_name, aux_model in homo_models.items():
                 aux_logits = forward_homophily_aux(aux_name, aux_model, data, norm_edge_weight)
                 assert_finite(f"{aux_name} logits", aux_logits)
                 aux_logits_list.append(aux_logits)
+                # Keep the feature-only MLP as an evaluation/ensemble expert, but
+                # do not let it shift the GARC+graph-aux training mixture.
+                if aux_name != 'mlp':
+                    mix_aux_logits_list.append(aux_logits)
                 aux_losses.append(cross_entropy_with_label_smoothing(
                     aux_logits[data.train_mask],
                     data.y[data.train_mask],
                     smoothing=args.homo_label_smooth,
                 ))
-            aux_mean_logits = torch.stack(aux_logits_list, dim=0).mean(dim=0) if aux_logits_list else None
+            train_aux_logits = mix_aux_logits_list if mix_aux_logits_list else aux_logits_list
+            aux_mean_logits = torch.stack(train_aux_logits, dim=0).mean(dim=0) if train_aux_logits else None
             if aux_losses and args.homo_aux_loss_weight > 0:
                 aux_loss_value = torch.stack(aux_losses).mean()
                 loss = loss + float(args.homo_aux_loss_weight) * aux_loss_value
@@ -2208,6 +2975,42 @@ def main() -> None:
                 final_name = best_final['name']
                 final_epochs = best_final['epochs']
 
+    refine_candidates = []
+    if use_homo and args.homo_refine != 'off':
+        refine_candidates = run_homophily_post_refinement(
+            model=model,
+            data=data,
+            homo_models=homo_models if use_homo else None,
+            norm_edge_weight=norm_edge_weight,
+            args=args,
+            num_classes=dataset.num_classes,
+            hom_priors=hom_priors,
+        )
+        if refine_candidates:
+            base_item = {
+                'name': final_name,
+                'epochs': final_epochs,
+                'train': train_acc,
+                'val': val_acc,
+                'test': test_acc,
+                'diag': eval_diag,
+                'choice': hom_choice,
+                'garc': _clone_state_dict_cpu(model.state_dict()),
+                'homo': _clone_state_dict_cpu(homo_models.state_dict()) if use_homo else None,
+            }
+            best_refine = max([base_item] + refine_candidates, key=lambda item: (item['val'], item['train']))
+            if best_refine['name'] != final_name:
+                model.load_state_dict(best_refine['garc'])
+                if use_homo and best_refine.get('homo') is not None:
+                    homo_models.load_state_dict(best_refine['homo'])
+                train_acc = best_refine['train']
+                val_acc = best_refine['val']
+                test_acc = best_refine['test']
+                eval_diag = best_refine['diag']
+                hom_choice = best_refine['choice']
+                final_name = best_refine['name']
+                final_epochs = best_refine['epochs']
+
     print("=" * 80)
     print(f"Dataset: {dataset.__class__.__name__} | num_nodes={data.num_nodes} | num_edges={data.edge_index.size(1)}")
     print(f"Best epoch={best_epoch}")
@@ -2228,6 +3031,13 @@ def main() -> None:
             for item in top_final
         ])
         print(f"Final soup candidates: {summary}")
+    if refine_candidates:
+        top_refine = sorted(refine_candidates, key=lambda item: (item['val'], item['train']), reverse=True)[:5]
+        refine_summary = "; ".join([
+            f"{item['name']}@{item['epochs']}:val={item['val']:.4f},test={item['test']:.4f},choice={item['choice']}"
+            for item in top_refine
+        ])
+        print(f"Final refinement candidates: {refine_summary}")
 
     if args.save_path:
         torch.save({
