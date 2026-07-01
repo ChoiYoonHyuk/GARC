@@ -573,7 +573,7 @@ def parse_name_list(spec: str, default: Tuple[str, ...]) -> Tuple[str, ...]:
 def row_normalize_features(x: Tensor, eps: float = 1e-12) -> Tensor:
     """Planetoid bag-of-words features work better after row normalization."""
     denom = x.abs().sum(dim=1, keepdim=True).clamp_min(eps)
-    return x / denom
+    return x / denom - 0.01
 
 
 def gcn_norm_weights(edge_index: Tensor, num_nodes: int, dtype: torch.dtype) -> Tensor:
