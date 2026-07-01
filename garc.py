@@ -1,6 +1,6 @@
 """
 GARC: Graph Anti-Reflection Coating for heterophilic message passing.
-Planetoid-only variant adds GRAND/GPR homophily experts.
+Planetoid-only variant adds GCNII/GRAND/GPR homophily experts.
 
 Run examples
 ------------
@@ -828,6 +828,118 @@ def one_hot_labels(y: Tensor, num_classes: int, dtype: torch.dtype) -> Tensor:
     return F.one_hot(y.long().clamp(min=0), num_classes=num_classes).to(dtype=dtype, device=y.device)
 
 
+@torch.no_grad()
+def _raw_text_features(data) -> Tensor:
+    """Return nonnegative unnormalized Planetoid bag-of-words features when available."""
+    x = getattr(data, 'homo_raw_x', data.x)
+    return torch.nan_to_num(x.float(), nan=0.0, posinf=1.0, neginf=0.0).clamp_min(0.0)
+
+
+@torch.no_grad()
+def train_class_prior(data, num_classes: int, dtype: torch.dtype, eps: float = 1e-12) -> Tensor:
+    labels = one_hot_labels(data.y, num_classes, dtype=dtype)
+    train_mask = data.train_mask.bool()
+    counts = labels[train_mask].sum(dim=0).clamp_min(eps)
+    return counts / counts.sum().clamp_min(eps)
+
+
+@torch.no_grad()
+def distribution_align_probs(
+    base_probs: Tensor,
+    data,
+    num_classes: int,
+    strength: float = 1.0,
+    scope: str = 'unlabeled',
+    eps: float = 1e-12,
+) -> Tensor:
+    """Train-label-only class-distribution alignment candidate.
+
+    It multiplicatively nudges the predicted class mass toward the labeled class
+    prior.  Validation decides whether this helps, and test labels are never
+    consulted.  This is useful when a strong LP/text prior overpredicts a subset
+    of classes on Cora/Citeseer.
+    """
+    p = normalize_probability_rows(base_probs)
+    target = train_class_prior(data, num_classes, dtype=p.dtype, eps=eps).to(device=p.device)
+    scope = str(scope).lower()
+    if scope in ('all', 'global'):
+        mask = torch.ones(p.size(0), dtype=torch.bool, device=p.device)
+    elif scope in ('evalfree', 'unlabeled_no_eval', 'noeval'):
+        mask = (~data.train_mask.bool()) & (~data.val_mask.bool()) & (~data.test_mask.bool())
+    else:
+        mask = ~data.train_mask.bool()
+    if mask.sum().item() == 0:
+        mask = torch.ones(p.size(0), dtype=torch.bool, device=p.device)
+    pred_mass = p[mask].mean(dim=0).clamp_min(eps)
+    ratio = (target.clamp_min(eps) / pred_mass).pow(float(strength))
+    return normalize_probability_rows(p * ratio.unsqueeze(0))
+
+
+@torch.no_grad()
+def build_feature_prototype_prior(
+    data,
+    num_classes: int,
+    temperature: float = 0.10,
+    tfidf: bool = False,
+    eps: float = 1e-12,
+) -> Tensor:
+    """Non-parametric class-centroid teacher over Planetoid text features."""
+    x = _raw_text_features(data)
+    if tfidf:
+        df = (x > 0).to(x.dtype).sum(dim=0, keepdim=True)
+        idf = torch.log((float(x.size(0)) + 1.0) / (df + 1.0)) + 1.0
+        x = x * idf
+    x = F.normalize(x, p=2, dim=-1, eps=eps)
+    train_mask = data.train_mask.bool()
+    prototypes = x.new_zeros((int(num_classes), x.size(1)))
+    for cls in range(int(num_classes)):
+        cls_mask = train_mask & (data.y == cls)
+        if cls_mask.any():
+            prototypes[cls] = x[cls_mask].mean(dim=0)
+    prototypes = F.normalize(prototypes, p=2, dim=-1, eps=eps)
+    logits = x @ prototypes.t()
+    temperature = max(float(temperature), 1e-4)
+    return normalize_probability_rows(torch.softmax(logits / temperature, dim=-1))
+
+
+@torch.no_grad()
+def build_multinomial_nb_prior(
+    data,
+    num_classes: int,
+    alpha: float = 1.0,
+    temperature: float = 2.0,
+    binary: bool = False,
+    eps: float = 1e-12,
+) -> Tensor:
+    """Train-label Multinomial/Bernoulli NB-style text prior.
+
+    Planetoid citation features are sparse bag-of-words vectors.  A simple
+    generative text-view teacher is complementary to graph propagation and costs
+    almost nothing.  It is only a validation-selected prior/mixing candidate.
+    """
+    x = _raw_text_features(data)
+    if binary:
+        x = (x > 0).to(x.dtype)
+    train_mask = data.train_mask.bool()
+    x_train = x[train_mask]
+    y_train = data.y[train_mask]
+    labels = one_hot_labels(y_train, num_classes, dtype=x.dtype)
+    alpha = max(float(alpha), eps)
+    class_feature = labels.t() @ x_train
+    feature_prob = class_feature + alpha
+    feature_prob = feature_prob / feature_prob.sum(dim=1, keepdim=True).clamp_min(eps)
+    class_count = labels.sum(dim=0) + alpha
+    class_prior = class_count / class_count.sum().clamp_min(eps)
+    logits = x @ feature_prob.clamp_min(eps).log().t() + class_prior.clamp_min(eps).log().unsqueeze(0)
+    temperature = max(float(temperature), 1e-4)
+    return normalize_probability_rows(torch.softmax(logits / temperature, dim=-1))
+
+
+def is_static_text_prior_name(name: str) -> bool:
+    head = str(name).split(':', 1)[0]
+    return head in ('featproto', 'tfidfproto', 'mnb', 'bmnb')
+
+
 def sigmoid_rampup(epoch: int, rampup_length: int) -> float:
     rampup_length = int(rampup_length)
     if rampup_length <= 0:
@@ -921,6 +1033,50 @@ class HomoGCNNet(nn.Module):
         h = self.lin2(h)
         h = propagate_weighted(h, edge_index, edge_weight) + self.bias2
         return h
+
+
+class HomoGCNIINet(nn.Module):
+    """Compact GCNII-style expert: deep low-pass propagation without oversmoothing."""
+
+    def __init__(
+        self,
+        in_dim: int,
+        hidden_dim: int,
+        num_classes: int,
+        dropout: float = 0.6,
+        layers: int = 16,
+        alpha: float = 0.10,
+        theta: float = 0.50,
+    ):
+        super().__init__()
+        self.dropout = float(dropout)
+        self.layers_count = max(1, int(layers))
+        self.alpha = min(max(float(alpha), 0.0), 1.0)
+        self.theta = max(float(theta), 1e-6)
+        self.lin_in = nn.Linear(in_dim, hidden_dim)
+        self.convs = nn.ModuleList([nn.Linear(hidden_dim, hidden_dim, bias=False) for _ in range(self.layers_count)])
+        self.norm = nn.LayerNorm(hidden_dim)
+        self.lin_out = nn.Linear(hidden_dim, num_classes)
+        self.reset_parameters()
+
+    def reset_parameters(self) -> None:
+        nn.init.xavier_uniform_(self.lin_in.weight)
+        nn.init.zeros_(self.lin_in.bias)
+        for conv in self.convs:
+            nn.init.xavier_uniform_(conv.weight)
+        nn.init.xavier_uniform_(self.lin_out.weight)
+        nn.init.zeros_(self.lin_out.bias)
+
+    def forward(self, x: Tensor, edge_index: Tensor, edge_weight: Tensor) -> Tensor:
+        h0 = F.relu(self.lin_in(F.dropout(x, p=self.dropout, training=self.training)))
+        h = h0
+        for layer_idx, conv in enumerate(self.convs, start=1):
+            beta = math.log(self.theta / float(layer_idx) + 1.0)
+            h_mix = (1.0 - self.alpha) * propagate_weighted(h, edge_index, edge_weight) + self.alpha * h0
+            h = (1.0 - beta) * h_mix + beta * conv(h_mix)
+            h = F.relu(self.norm(h))
+            h = F.dropout(h, p=self.dropout, training=self.training)
+        return self.lin_out(h)
 
 
 class HomoGPRNet(nn.Module):
@@ -1177,6 +1333,16 @@ def build_homophily_aux_models(args: argparse.Namespace, in_dim: int, hidden_dim
                 num_classes=num_classes,
                 dropout=args.homo_dropout,
             )
+        elif name == 'gcnii':
+            models[name] = HomoGCNIINet(
+                in_dim=in_dim,
+                hidden_dim=args.homo_hidden,
+                num_classes=num_classes,
+                dropout=args.homo_gcnii_dropout,
+                layers=args.homo_gcnii_layers,
+                alpha=args.homo_gcnii_alpha,
+                theta=args.homo_gcnii_theta,
+            )
         elif name == 'sgc':
             models[name] = HomoCachedMLPNet(
                 in_dim=in_dim,
@@ -1240,7 +1406,7 @@ def build_homophily_aux_models(args: argparse.Namespace, in_dim: int, hidden_dim
         elif name in ('none', 'off'):
             continue
         else:
-            raise ValueError(f"unknown --homo_aux_models entry: {name!r}; use appnp,gcn,sgc,gpr,gamlp,grand,sign,mlp")
+            raise ValueError(f"unknown --homo_aux_models entry: {name!r}; use appnp,gcn,gcnii,sgc,gpr,gamlp,grand,sign,mlp")
     return models
 
 @torch.no_grad()
@@ -1287,33 +1453,57 @@ def build_train_label_prior(
 
 @torch.no_grad()
 def prepare_homophily_priors(args: argparse.Namespace, data, num_classes: int, edge_weight: Tensor) -> list:
-    if args.homo_lp == 'off':
-        return []
     priors = []
-    norm_items = homophily_post_norm_items(data, edge_weight, args)
-    seed_spec = str(getattr(args, 'homo_lp_seed', 'uniform')).strip().lower()
-    if seed_spec in ('', 'auto'):
-        seed_bases = ('uniform', 'zero', 'class') if is_planetoid_homophilic(getattr(args, 'data', -1)) else ('uniform',)
-    else:
-        seed_bases = parse_name_list(seed_spec, ('uniform',))
-    for norm_name, norm_weight in norm_items:
-        for seed_base in seed_bases:
-            for steps in parse_int_grid(args.homo_lp_steps, (20, 50, 100)):
-                for alpha in parse_float_grid(args.homo_lp_alpha, (0.05, 0.10, 0.20)):
-                    for strength in parse_float_grid(args.homo_lp_train_strength, (1.0,)):
-                        prior = build_train_label_prior(
-                            data=data,
-                            num_classes=num_classes,
-                            edge_weight=norm_weight,
-                            steps=steps,
-                            alpha=alpha,
-                            train_strength=strength,
-                            clamp_train=not args.homo_lp_no_clamp,
-                            seed_base=seed_base,
-                        )
-                        priors.append((f"lp:{norm_name}:{seed_base}:s{steps}:a{alpha:g}:t{strength:g}", prior))
-    return priors
 
+    if args.homo_lp != 'off':
+        norm_items = homophily_post_norm_items(data, edge_weight, args)
+        seed_spec = str(getattr(args, 'homo_lp_seed', 'uniform')).strip().lower()
+        if seed_spec in ('', 'auto'):
+            seed_bases = ('uniform', 'zero', 'class') if is_planetoid_homophilic(getattr(args, 'data', -1)) else ('uniform',)
+        else:
+            seed_bases = parse_name_list(seed_spec, ('uniform',))
+        for norm_name, norm_weight in norm_items:
+            for seed_base in seed_bases:
+                for steps in parse_int_grid(args.homo_lp_steps, (20, 50, 100)):
+                    for alpha in parse_float_grid(args.homo_lp_alpha, (0.05, 0.10, 0.20)):
+                        for strength in parse_float_grid(args.homo_lp_train_strength, (1.0,)):
+                            prior = build_train_label_prior(
+                                data=data,
+                                num_classes=num_classes,
+                                edge_weight=norm_weight,
+                                steps=steps,
+                                alpha=alpha,
+                                train_strength=strength,
+                                clamp_train=not args.homo_lp_no_clamp,
+                                seed_base=seed_base,
+                            )
+                            priors.append((f"lp:{norm_name}:{seed_base}:s{steps}:a{alpha:g}:t{strength:g}", prior))
+
+    # Feature/text priors are train-label-only and deterministic.  They are not a
+    # new backbone and do not change the optimizer trajectory; they supply a
+    # complementary bag-of-words view for final validation-selected mixing.
+    if getattr(args, 'homo_feature_prior', 'auto') != 'off':
+        for temp in parse_float_grid(getattr(args, 'homo_feature_prior_temps', '0.05,0.10,0.20'), (0.05, 0.10, 0.20)):
+            priors.append((f"featproto:T{temp:g}", build_feature_prototype_prior(data, num_classes, temperature=temp, tfidf=False)))
+            if getattr(args, 'homo_feature_prior_tfidf', 'auto') != 'off':
+                priors.append((f"tfidfproto:T{temp:g}", build_feature_prototype_prior(data, num_classes, temperature=temp, tfidf=True)))
+
+    if getattr(args, 'homo_text_prior', 'auto') != 'off':
+        alphas = parse_float_grid(getattr(args, 'homo_text_prior_alpha', '0.1,1.0'), (0.1, 1.0))
+        temps = parse_float_grid(getattr(args, 'homo_text_prior_temps', '1.0,2.0,4.0'), (1.0, 2.0, 4.0))
+        use_binary = getattr(args, 'homo_text_prior_binary', 'auto') != 'off'
+        for nb_alpha in alphas:
+            for temp in temps:
+                priors.append((
+                    f"mnb:a{nb_alpha:g}:T{temp:g}",
+                    build_multinomial_nb_prior(data, num_classes, alpha=nb_alpha, temperature=temp, binary=False),
+                ))
+                if use_binary:
+                    priors.append((
+                        f"bmnb:a{nb_alpha:g}:T{temp:g}",
+                        build_multinomial_nb_prior(data, num_classes, alpha=nb_alpha, temperature=temp, binary=True),
+                    ))
+    return priors
 
 @torch.no_grad()
 def correct_and_smooth_probs(
@@ -1582,7 +1772,12 @@ def select_homophily_candidate(
     if hom_priors is None:
         hom_priors = []
     for prior_name, prior in hom_priors:
-        base_candidates.append(_candidate_stats(prior_name, prior, data))
+        # Static feature/text priors are useful as teachers, but letting them
+        # dominate early checkpoint selection can freeze an under-trained GARC
+        # state.  They are direct candidates only in final full-stack scoring;
+        # otherwise they enter through mix/PoE/adaptive postprocessing below.
+        if (not is_static_text_prior_name(prior_name)) or getattr(args, '_homo_stack_now', False):
+            base_candidates.append(_candidate_stats(prior_name, prior, data))
 
     # Raw + each auxiliary logit ensemble.
     raw_logits = logits_by_name.get('garc')
@@ -1638,6 +1833,25 @@ def select_homophily_candidate(
         return train_acc, val_acc, test_acc, diag, best_name
 
     post_norm_items = homophily_post_norm_items(data, edge_weight, args)
+
+    if getattr(args, 'homo_dist_align', 'auto') != 'off':
+        # FixMatch-style class-mass correction over the best validation heads.
+        # This is deliberately post-only and train-label-only.
+        da_topk = max(1, int(getattr(args, 'homo_dist_align_topk', 24)))
+        da_bases = sorted(base_candidates, key=lambda item: (item[3], item[2]), reverse=True)[:da_topk]
+        for base_name, base_scores, _, _, _ in da_bases:
+            base_probs = scores_to_probs(base_scores)
+            for strength in parse_float_grid(getattr(args, 'homo_dist_align_strength', '0.25,0.50,0.75,1.0'), (0.25, 0.50, 0.75, 1.0)):
+                probs = distribution_align_probs(
+                    base_probs=base_probs,
+                    data=data,
+                    num_classes=num_classes,
+                    strength=float(strength),
+                    scope=getattr(args, 'homo_dist_align_scope', 'unlabeled'),
+                )
+                cand = _candidate_stats(f"{base_name}+da:s{strength:g}", probs, data)
+                if (cand[3], cand[2]) > (best[3], best[2]):
+                    best = cand
 
     lp_blends = parse_float_grid(args.homo_lp_blend, (0.10, 0.20, 0.35, 0.50, 0.65))
     if args.homo_lp != 'off' and hom_priors:
@@ -1878,9 +2092,13 @@ def parse_args() -> argparse.Namespace:
     # Planetoid-only homophily path.  These are ignored for data_id >= 3.
     parser.add_argument('--homo_aux', type=str, default='auto', choices=['auto', 'off'], help='enable Planetoid-only auxiliary heads')
     parser.add_argument('--homo_profile', type=str, default='auto', choices=['auto', 'none', 'fast', 'strong'], help='Planetoid-only speed/accuracy profile')
-    parser.add_argument('--homo_aux_models', type=str, default='auto', help='auto or comma-separated heads: appnp,gcn,sgc,gpr,gamlp,grand,sign,mlp')
+    parser.add_argument('--homo_aux_models', type=str, default='auto', help='auto or comma-separated heads: appnp,gcn,gcnii,sgc,gpr,gamlp,grand,sign,mlp')
     parser.add_argument('--homo_hidden', type=int, default=-1)
     parser.add_argument('--homo_dropout', type=float, default=-1.0)
+    parser.add_argument('--homo_gcnii_layers', type=int, default=-1, help='Planetoid-only GCNII auxiliary depth; auto if negative')
+    parser.add_argument('--homo_gcnii_dropout', type=float, default=-1.0)
+    parser.add_argument('--homo_gcnii_alpha', type=float, default=0.10, help='GCNII initial residual strength')
+    parser.add_argument('--homo_gcnii_theta', type=float, default=0.50, help='GCNII identity-mapping schedule scale')
     parser.add_argument('--homo_lr', type=float, default=-1.0)
     parser.add_argument('--homo_weight_decay', type=float, default=-1.0)
     parser.add_argument('--homo_aux_loss_weight', type=float, default=1.0)
@@ -1944,6 +2162,17 @@ def parse_args() -> argparse.Namespace:
     parser.add_argument('--homo_adaptive_lp', type=str, default='auto', choices=['auto', 'off'], help='node-wise confidence-adaptive LP/prior mixing')
     parser.add_argument('--homo_adaptive_lp_taus', type=str, default='0.03,0.05,0.10')
     parser.add_argument('--homo_lp_no_clamp', action='store_true')
+    parser.add_argument('--homo_feature_prior', type=str, default='auto', choices=['auto', 'off'], help='add train-label feature-centroid prior candidates')
+    parser.add_argument('--homo_feature_prior_temps', type=str, default='0.05,0.10,0.20')
+    parser.add_argument('--homo_feature_prior_tfidf', type=str, default='auto', choices=['auto', 'off'], help='also evaluate TF-IDF centroid prior candidates')
+    parser.add_argument('--homo_text_prior', type=str, default='auto', choices=['auto', 'off'], help='add train-label Naive-Bayes text prior candidates')
+    parser.add_argument('--homo_text_prior_alpha', type=str, default='0.1,1.0')
+    parser.add_argument('--homo_text_prior_temps', type=str, default='1.0,2.0,4.0')
+    parser.add_argument('--homo_text_prior_binary', type=str, default='auto', choices=['auto', 'off'], help='also evaluate binarized Multinomial-NB text priors')
+    parser.add_argument('--homo_dist_align', type=str, default='auto', choices=['auto', 'off'], help='validation-selected class distribution alignment candidates')
+    parser.add_argument('--homo_dist_align_strength', type=str, default='0.25,0.50,0.75,1.0')
+    parser.add_argument('--homo_dist_align_scope', type=str, default='unlabeled')
+    parser.add_argument('--homo_dist_align_topk', type=int, default=24)
 
     parser.add_argument('--homo_pred_smooth', type=str, default='auto', choices=['auto', 'off'], help='validation-selected prediction smoothing candidates')
     parser.add_argument('--homo_pred_smooth_steps', type=str, default='4,8,16')
@@ -1981,7 +2210,7 @@ def parse_args() -> argparse.Namespace:
     parser.add_argument('--homo_refine_scope', type=str, default='head', choices=['head', 'full'], help='head=freeze GARC body and tune classifier/aux heads; full=tune all')
     parser.add_argument('--homo_refine_include_eval', action='store_true', help='allow val/test nodes to receive pseudo-label loss; off keeps validation clean')
 
-    parser.add_argument('--homo_pseudo', type=str, default='off', choices=['auto', 'off'], help='validation-selected pseudo-label propagation candidates')
+    parser.add_argument('--homo_pseudo', type=str, default='auto', choices=['auto', 'off'], help='validation-selected pseudo-label propagation candidates')
     parser.add_argument('--homo_pseudo_conf', type=str, default='0.90,0.95,0.98')
     parser.add_argument('--homo_pseudo_steps', type=str, default='10,20,50')
     parser.add_argument('--homo_pseudo_alpha', type=str, default='0.05,0.10,0.20')
@@ -2018,6 +2247,10 @@ def apply_homophily_profile(args: argparse.Namespace) -> None:
             args.homo_hidden = 64
         if args.homo_dropout < 0:
             args.homo_dropout = 0.6
+        if args.homo_gcnii_layers < 0:
+            args.homo_gcnii_layers = 8
+        if args.homo_gcnii_dropout < 0:
+            args.homo_gcnii_dropout = args.homo_dropout
         if args.homo_lr < 0:
             args.homo_lr = 1e-2
         if args.homo_weight_decay < 0:
@@ -2054,6 +2287,17 @@ def apply_homophily_profile(args: argparse.Namespace) -> None:
             args.homo_grand_cons_weight = 0.0
         if args.homo_grand_cons_rampup < 0:
             args.homo_grand_cons_rampup = 50
+        if getattr(args, 'homo_feature_prior', 'auto') == 'auto':
+            args.homo_feature_prior = 'off'
+        if getattr(args, 'homo_feature_prior_tfidf', 'auto') == 'auto':
+            args.homo_feature_prior_tfidf = 'off'
+        if getattr(args, 'homo_text_prior', 'auto') == 'auto':
+            args.homo_text_prior = 'off'
+        if getattr(args, 'homo_text_prior_binary', 'auto') == 'auto':
+            args.homo_text_prior_binary = 'off'
+        if getattr(args, 'homo_dist_align', 'auto') == 'auto':
+            args.homo_dist_align = 'off'
+        args.homo_dist_align_topk = max(1, int(getattr(args, 'homo_dist_align_topk', 24)))
         if args.homo_prior_loss_weight < 0:
             args.homo_prior_loss_weight = 0.0
         if args.homo_prior_loss_conf < 0:
@@ -2091,6 +2335,10 @@ def apply_homophily_profile(args: argparse.Namespace) -> None:
             args.homo_refine_max_per_class = 0
         if args.homo_refine_min_nodes < 0:
             args.homo_refine_min_nodes = 0
+        args.homo_gcnii_layers = max(1, int(args.homo_gcnii_layers))
+        args.homo_gcnii_dropout = min(max(float(args.homo_gcnii_dropout), 0.0), 0.95)
+        args.homo_gcnii_alpha = min(max(float(args.homo_gcnii_alpha), 0.0), 1.0)
+        args.homo_gcnii_theta = max(float(args.homo_gcnii_theta), 1e-6)
         args.homo_gpr_steps = max(0, int(args.homo_gpr_steps))
         args.homo_gpr_alpha = min(max(float(args.homo_gpr_alpha), 1e-4), 1.0)
         args.homo_gpr_dropout = min(max(float(args.homo_gpr_dropout), 0.0), 0.95)
@@ -2118,6 +2366,10 @@ def apply_homophily_profile(args: argparse.Namespace) -> None:
             args.homo_hidden = 64
         if args.homo_dropout < 0:
             args.homo_dropout = 0.6
+        if args.homo_gcnii_layers < 0:
+            args.homo_gcnii_layers = 8
+        if args.homo_gcnii_dropout < 0:
+            args.homo_gcnii_dropout = args.homo_dropout
         if args.homo_lr < 0:
             args.homo_lr = 1e-2
         if args.homo_weight_decay < 0:
@@ -2154,6 +2406,17 @@ def apply_homophily_profile(args: argparse.Namespace) -> None:
             args.homo_grand_cons_weight = 0.0
         if args.homo_grand_cons_rampup < 0:
             args.homo_grand_cons_rampup = 50
+        if getattr(args, 'homo_feature_prior', 'auto') == 'auto':
+            args.homo_feature_prior = 'off'
+        if getattr(args, 'homo_feature_prior_tfidf', 'auto') == 'auto':
+            args.homo_feature_prior_tfidf = 'off'
+        if getattr(args, 'homo_text_prior', 'auto') == 'auto':
+            args.homo_text_prior = 'off'
+        if getattr(args, 'homo_text_prior_binary', 'auto') == 'auto':
+            args.homo_text_prior_binary = 'off'
+        if getattr(args, 'homo_dist_align', 'auto') == 'auto':
+            args.homo_dist_align = 'off'
+        args.homo_dist_align_topk = max(1, int(getattr(args, 'homo_dist_align_topk', 24)))
         if args.homo_prior_loss_weight < 0:
             args.homo_prior_loss_weight = 0.0
         if args.homo_prior_loss_conf < 0:
@@ -2191,6 +2454,10 @@ def apply_homophily_profile(args: argparse.Namespace) -> None:
             args.homo_refine_max_per_class = 0
         if args.homo_refine_min_nodes < 0:
             args.homo_refine_min_nodes = 0
+        args.homo_gcnii_layers = max(1, int(args.homo_gcnii_layers))
+        args.homo_gcnii_dropout = min(max(float(args.homo_gcnii_dropout), 0.0), 0.95)
+        args.homo_gcnii_alpha = min(max(float(args.homo_gcnii_alpha), 0.0), 1.0)
+        args.homo_gcnii_theta = max(float(args.homo_gcnii_theta), 1e-6)
         args.homo_gpr_steps = max(0, int(args.homo_gpr_steps))
         args.homo_gpr_alpha = min(max(float(args.homo_gpr_alpha), 1e-4), 1.0)
         args.homo_gpr_dropout = min(max(float(args.homo_gpr_dropout), 0.0), 0.95)
@@ -2210,19 +2477,20 @@ def apply_homophily_profile(args: argparse.Namespace) -> None:
         args.homo_grand_cons_rampup = max(0, int(args.homo_grand_cons_rampup))
         return
 
-    # The default profile now adds two complementary SOTA-inspired experts:
-    # learned GPR filtering and GRAND random-propagation consistency.  They are
+    # The default profile now adds compact SOTA-inspired experts:
+    # GCNII initial residuals, learned GPR filtering, and GRAND consistency.  They are
     # Planetoid-only and validation can still reject them at evaluation time.
     if args.homo_aux_models == 'auto':
         if args.data == 0:
-            args.homo_aux_models = 'appnp,gcn,sgc,gpr,gamlp,grand,mlp'
+            args.homo_aux_models = 'appnp,gcn,gcnii,sgc,gpr,gamlp,grand,mlp'
         elif args.data == 1:
-            args.homo_aux_models = 'appnp,gcn,sgc,gpr,gamlp,grand,mlp'
+            args.homo_aux_models = 'appnp,gcn,gcnii,sgc,gpr,gamlp,grand,mlp'
         else:
-            args.homo_aux_models = 'appnp,gcn,sgc,gpr,gamlp'
+            args.homo_aux_models = 'appnp,gcn,gcnii,sgc,gpr,gamlp'
 
     if args.data == 0:      # Cora
         hidden, dropout, wd = 64, 0.60, 5e-4
+        gcnii_layers, gcnii_dropout = 16, 0.60
         sgc_steps = 2
         mlp_dropout = 0.65
         gpr_steps, gpr_alpha, gpr_dropout = 8, 0.10, 0.60
@@ -2236,6 +2504,7 @@ def apply_homophily_profile(args: argparse.Namespace) -> None:
         refine_conf, refine_max_pc, refine_min_nodes = '0.90,0.95', 120, 40
     elif args.data == 1:    # Citeseer: noisy/sparse features benefit most from GRAND + adaptive GPR.
         hidden, dropout, wd = 96, 0.65, 1e-3
+        gcnii_layers, gcnii_dropout = 24, 0.65
         sgc_steps = 3
         mlp_dropout = 0.70
         gpr_steps, gpr_alpha, gpr_dropout = 10, 0.10, 0.65
@@ -2250,6 +2519,7 @@ def apply_homophily_profile(args: argparse.Namespace) -> None:
         refine_conf, refine_max_pc, refine_min_nodes = '0.80,0.85,0.90', 100, 50
     else:                   # Pubmed
         hidden, dropout, wd = 64, 0.50, 5e-4
+        gcnii_layers, gcnii_dropout = 12, 0.50
         sgc_steps = 2
         mlp_dropout = 0.55
         gpr_steps, gpr_alpha, gpr_dropout = 6, 0.10, 0.50
@@ -2263,10 +2533,10 @@ def apply_homophily_profile(args: argparse.Namespace) -> None:
         refine_conf, refine_max_pc, refine_min_nodes = '0.90,0.95', 200, 80
 
     if profile == 'fast':
-        # Less postprocessing and no per-epoch GCN auxiliary head; keep GPR because
+        # Less postprocessing and no deep per-epoch GCN-style heads; keep GPR because
         # it propagates low-dimensional logits and is cheap.
         names = list(parse_name_list(args.homo_aux_models, tuple()))
-        names = [name for name in names if name != 'gcn']
+        names = [name for name in names if name not in ('gcn', 'gcnii')]
         if args.data == 2:
             names = [name for name in names if name != 'grand']
         args.homo_aux_models = ','.join(names) if names else 'appnp,sgc,gpr'
@@ -2289,6 +2559,8 @@ def apply_homophily_profile(args: argparse.Namespace) -> None:
             names.append('grand')
         if 'gpr' not in names:
             names.append('gpr')
+        if 'gcnii' not in names:
+            names.append('gcnii')
         if 'gamlp' not in names:
             names.append('gamlp')
         args.homo_aux_models = ','.join(names)
@@ -2298,6 +2570,7 @@ def apply_homophily_profile(args: argparse.Namespace) -> None:
         mc_samples = max(mc_samples, 24)
         grand_samples = max(grand_samples, 3 if args.data == 1 else 2)
         grand_cons_w *= 1.20
+        gcnii_layers = max(gcnii_layers, 32 if args.data == 1 else 16)
         gamlp_hops = max(gamlp_hops, 4 if args.data == 1 else 3)
         gamlp_label_scale *= 1.10
         refine_epochs = max(refine_epochs, int(round(refine_epochs * 1.25)))
@@ -2314,6 +2587,10 @@ def apply_homophily_profile(args: argparse.Namespace) -> None:
         args.homo_hidden = hidden
     if args.homo_dropout < 0:
         args.homo_dropout = dropout
+    if args.homo_gcnii_layers < 0:
+        args.homo_gcnii_layers = gcnii_layers
+    if args.homo_gcnii_dropout < 0:
+        args.homo_gcnii_dropout = gcnii_dropout
     if args.homo_lr < 0:
         args.homo_lr = 1e-2
     if args.homo_weight_decay < 0:
@@ -2374,6 +2651,26 @@ def apply_homophily_profile(args: argparse.Namespace) -> None:
         args.homo_refine_max_per_class = refine_max_pc
     if args.homo_refine_min_nodes < 0:
         args.homo_refine_min_nodes = refine_min_nodes
+
+    # Last-mile train-label feature/text priors are enabled only for the Planetoid
+    # homophily path.  They do not alter training unless selected during the
+    # validation post stage.
+    if getattr(args, 'homo_feature_prior', 'auto') == 'auto':
+        args.homo_feature_prior = 'auto'
+    if getattr(args, 'homo_feature_prior_tfidf', 'auto') == 'auto' and args.data == 2:
+        # Pubmed features are denser and smaller; raw prototypes are enough by default.
+        args.homo_feature_prior_tfidf = 'off'
+    if getattr(args, 'homo_text_prior', 'auto') == 'auto':
+        args.homo_text_prior = 'auto'
+    if getattr(args, 'homo_text_prior_binary', 'auto') == 'auto' and args.data == 2:
+        args.homo_text_prior_binary = 'off'
+    if getattr(args, 'homo_feature_prior_temps', '') == '0.05,0.10,0.20' and args.data == 1:
+        args.homo_feature_prior_temps = '0.03,0.05,0.10,0.20'
+    if getattr(args, 'homo_text_prior_temps', '') == '1.0,2.0,4.0' and args.data == 1:
+        args.homo_text_prior_temps = '1.0,2.0,4.0,6.0'
+    if getattr(args, 'homo_dist_align', 'auto') == 'auto':
+        args.homo_dist_align = 'auto'
+    args.homo_dist_align_topk = max(1, int(getattr(args, 'homo_dist_align_topk', 24)))
 
     args.homo_full_eval_every = max(1, int(args.homo_full_eval_every))
     args.homo_post_topk = max(1, int(args.homo_post_topk))
@@ -3239,6 +3536,10 @@ def main() -> None:
         raise ValueError("training labels are outside [0, num_classes)")
 
     use_homo = is_planetoid_homophilic(args.data) and args.homo_aux != 'off'
+    if use_homo:
+        # Keep the original nonnegative bag-of-words view for deterministic
+        # feature/text priors before row-normalizing the trainable input.
+        data.homo_raw_x = data.x.detach().clone()
     if use_homo and not args.no_homo_row_norm:
         data.x = row_normalize_features(data.x)
 
@@ -3323,14 +3624,16 @@ def main() -> None:
         print(
             f"[homophily] enabled for data_id={args.data}: profile={args.homo_profile}, "
             f"aux={list(homo_models.keys())}, cached={cached}, row_norm={not args.no_homo_row_norm}, "
-            f"label_priors={len(hom_priors)}, pred_smooth={args.homo_pred_smooth}, cs={args.homo_cs}, "
-            f"post_norms={args.homo_post_norms}, lp_seed={args.homo_lp_seed}, "
+            f"label_priors={len(hom_priors)}, feature_prior={args.homo_feature_prior}/{args.homo_feature_prior_tfidf}, "
+            f"text_prior={args.homo_text_prior}/{args.homo_text_prior_binary}, dist_align={args.homo_dist_align}, "
+            f"pred_smooth={args.homo_pred_smooth}, cs={args.homo_cs}, post_norms={args.homo_post_norms}, lp_seed={args.homo_lp_seed}, "
             f"adaptive_lp={args.homo_adaptive_lp}, cs_auto={args.homo_cs_autoscale}, "
             f"pseudo={args.homo_pseudo}, full_eval_every={args.homo_full_eval_every}, "
             f"prior_loss_w={args.homo_prior_loss_weight:g}, "
             f"ema={args.homo_ema}, ema_decay={args.homo_ema_decay:g}, "
             f"ema_start={args.homo_ema_start}, ema_eval_every={args.homo_ema_eval_every}, "
             f"stack={args.homo_stack}, mc={args.homo_mc_dropout}:{args.homo_mc_samples}, "
+            f"gcnii=L{args.homo_gcnii_layers}:a{args.homo_gcnii_alpha:g}:t{args.homo_gcnii_theta:g}, "
             f"gpr=K{args.homo_gpr_steps}:a{args.homo_gpr_alpha:g}, "
             f"gamlp=K{args.homo_gamlp_hops}:label{args.homo_gamlp_label}:norm{args.homo_gamlp_label_norm}:scale{args.homo_gamlp_label_scale:g}, "
             f"grand=s{args.homo_grand_samples}:K{args.homo_grand_steps}:drop{args.homo_grand_dropnode:g}:cw{args.homo_grand_cons_weight:g}, "
