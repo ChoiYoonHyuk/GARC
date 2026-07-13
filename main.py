@@ -1,13 +1,10 @@
 """
-GARC: Graph Anti-Reflection Coating for heterophilic message passing.
-Legacy Planetoid-only auxiliary code is retained but disabled for the heterophilic dataset mapping.
-
 Run examples
 ------------
     python main.py 0                  # RomanEmpire
     python main.py 3 --epochs 500     # Chameleon
 
-Dataset id mapping is intentionally kept compatible with the attached code:
+Dataset ids are as follows:
 0=RomanEmpire, 1=Minesweeper, 2=AmazonRatings, 3=Chameleon, 4=Squirrel,
 5=Actor, 6=Cornell, 7=Texas, else=Wisconsin.
 
