@@ -1,10 +1,21 @@
 #!/usr/bin/env python3
-"""
+"""Run the revised RQ4 clean-trained structural-corruption experiment.
+
+The protocol trains one GARC checkpoint on the clean graph for each
+(dataset, split, seed) tuple. The checkpoint is frozen before any graph
+corruption is applied. Every corrupted graph is evaluated with the same model
+parameters under five inference-time gate controls:
+
 * LearnedGate
 * AllOn
 * MeanMatched
 * ShuffledGate
 * OracleMask
+
+The primary diagnostics use the sign of the projected ungated bracketed
+message, not edge provenance, to define projected-positive and
+projected-negative edge-port pairs. The script writes raw run-level results,
+aggregate CSV files, and the paper-ready 2x2 RQ4 PNG in one execution.
 """
 
 from __future__ import annotations
@@ -83,7 +94,7 @@ CORRUPTION_TYPES = [
     "oracle_negative",
 ]
 
-SCRIPT_VERSION = "rq4-clean-frozen-v4-integrated-plot"
+SCRIPT_VERSION = "rq4-clean-frozen-v5-resilient-corruption-plans"
 
 FIGURE_GATE_LABELS = {
     "LearnedGate": "Learned",
@@ -102,7 +113,7 @@ FIGURE_CORRUPTION_LABELS = {
 
 @dataclass(frozen=True)
 class CoreConfig:
-    epochs: int = 1000
+    epochs: int = 250
     patience: int = 200
     eval_every: int = 1
     lr: float = 1e-3
@@ -670,19 +681,13 @@ def _swap_pop(values: list[int], index: int) -> int:
     return values.pop()
 
 
-def build_degree_swap_plan(
-    clean_edge_index: Tensor,
+def _try_degree_swap_operations(
+    original_codes: np.ndarray,
     num_nodes: int,
-    max_rate: float,
+    max_operations: int,
     seed: int,
-) -> CorruptionPlan:
-    original_codes = _unique_undirected_codes(clean_edge_index, num_nodes)
-    original_count = int(original_codes.size)
-    target_changed = int(round(float(max_rate) * original_count))
-    max_operations = target_changed // 2
-    if max_operations <= 0:
-        return CorruptionPlan(kind="degree_swap", original_unique_edges=original_count)
-
+) -> list[tuple[int, int, int, int]]:
+    """Build one deterministic greedy nested degree-swap attempt."""
     rng = np.random.default_rng(seed)
     remaining = [int(code) for code in original_codes]
     rng.shuffle(remaining)
@@ -690,7 +695,7 @@ def build_degree_swap_plan(
     original_set = set(remaining)
     operations: list[tuple[int, int, int, int]] = []
 
-    for operation_index in range(max_operations):
+    for _ in range(max_operations):
         if len(remaining) < 2:
             break
         found = False
@@ -736,19 +741,72 @@ def build_degree_swap_plan(
         if not found:
             break
 
-    if len(operations) < max_operations:
-        achieved = 2.0 * len(operations) / max(1, original_count)
-        raise RuntimeError(
-            f"degree-swap plan reached ratio {achieved:.3f}, below requested {max_rate:.3f}. "
-            "Use a smaller maximum corruption ratio."
+    return operations
+
+
+def build_degree_swap_plan(
+    clean_edge_index: Tensor,
+    num_nodes: int,
+    max_rate: float,
+    seed: int,
+) -> CorruptionPlan:
+    original_codes = _unique_undirected_codes(clean_edge_index, num_nodes)
+    original_count = int(original_codes.size)
+    target_changed = int(round(float(max_rate) * original_count))
+    max_operations = target_changed // 2
+    if max_operations <= 0:
+        return CorruptionPlan(
+            kind="degree_swap",
+            original_unique_edges=original_count,
+            metadata={
+                "requested_max_rate": float(max_rate),
+                "max_achievable_rate": 0.0,
+                "available_changed_unique_edges": 0,
+            },
+        )
+
+    # A single greedy pass can get stuck near the end, especially on small WebKB
+    # graphs. Retry deterministically and keep the longest valid nested plan.
+    restart_count = 12 if original_count <= 5000 else 3
+    best_operations: list[tuple[int, int, int, int]] = []
+    for restart in range(restart_count):
+        restart_seed = make_protocol_seed(seed, restart, "degree-swap-restart")
+        operations = _try_degree_swap_operations(
+            original_codes=original_codes,
+            num_nodes=num_nodes,
+            max_operations=max_operations,
+            seed=restart_seed,
+        )
+        if len(operations) > len(best_operations):
+            best_operations = operations
+        if len(best_operations) >= max_operations:
+            break
+
+    available_changed = 2 * len(best_operations)
+    achieved_rate = available_changed / max(1, original_count)
+    if len(best_operations) < max_operations:
+        warnings.warn(
+            "degree-swap could not realize the full requested maximum ratio "
+            f"{max_rate:.6f}; the largest nested plan changes "
+            f"{available_changed}/{original_count} unique edges "
+            f"(ratio={achieved_rate:.6f}). Higher requested rates will be "
+            "recorded as errors and skipped without aborting other RQ4 runs.",
+            RuntimeWarning,
+            stacklevel=2,
         )
 
     return CorruptionPlan(
         kind="degree_swap",
         original_unique_edges=original_count,
-        swap_operations=operations,
+        swap_operations=best_operations,
+        metadata={
+            "requested_max_rate": float(max_rate),
+            "target_changed_unique_edges": int(target_changed),
+            "available_changed_unique_edges": int(available_changed),
+            "max_achievable_rate": float(achieved_rate),
+            "restart_count": int(restart_count),
+        },
     )
-
 
 def apply_corruption_plan(
     clean_data: Any,
@@ -807,11 +865,25 @@ def apply_corruption_plan(
         raise ValueError(f"unknown corruption plan kind: {plan.kind}")
 
     target_changed = int(round(corruption_rate * plan.original_unique_edges))
-    operation_count = target_changed // 2
-    if operation_count > len(plan.swap_operations):
-        raise ValueError(
-            f"corruption plan contains {len(plan.swap_operations)} swaps, requested {operation_count}"
-        )
+    requested_operation_count = target_changed // 2
+    available_operation_count = len(plan.swap_operations)
+    operation_count = requested_operation_count
+    if requested_operation_count > available_operation_count:
+        available_changed = 2 * available_operation_count
+        achievable_rate = available_changed / max(1, plan.original_unique_edges)
+        shortfall_rate = corruption_rate - achievable_rate
+        # Accept only a numerically negligible near-1.0 shortfall (for example,
+        # one final swap on a large graph). Larger shortfalls are skipped by the
+        # per-rate error isolation in run_one_dataset_pair.
+        tolerance = min(5e-3, max(1e-3, 2.0 / max(1, plan.original_unique_edges)))
+        if shortfall_rate <= tolerance:
+            operation_count = available_operation_count
+        else:
+            raise ValueError(
+                f"degree-swap requested ratio {corruption_rate:.6f}, but this graph's "
+                f"nested plan supports at most {achievable_rate:.6f} "
+                f"({available_changed}/{plan.original_unique_edges} unique edges)"
+            )
 
     current = set(original_set)
     for old_first, old_second, new_first, new_second in plan.swap_operations[:operation_count]:
@@ -2584,6 +2656,45 @@ def _row_template(
     }
 
 
+def _append_error_rows(
+    raw_path: Path,
+    raw_frame: pd.DataFrame,
+    experiment_id: str,
+    dataset_id: int,
+    split: int,
+    seed: int,
+    corruption_types: Sequence[str],
+    rates: Sequence[float],
+    gate_modes: Sequence[str],
+    error_text: str,
+    completed: set[tuple[Any, ...]],
+    force: bool,
+) -> pd.DataFrame:
+    """Record scoped failures without converting unrelated runs into errors."""
+    for corruption_type in corruption_types:
+        for rate in rates:
+            for gate_mode in gate_modes:
+                template = _row_template(
+                    experiment_id=experiment_id,
+                    dataset_id=dataset_id,
+                    split=split,
+                    seed=seed,
+                    corruption_type=corruption_type,
+                    corruption_rate=rate,
+                    gate_mode=gate_mode,
+                )
+                if not force and result_key(template) in completed:
+                    continue
+                error_row = {
+                    **template,
+                    "status": "error",
+                    "error": error_text,
+                    "dataset": DATASET_ID_TO_NAME[dataset_id],
+                }
+                raw_frame = append_row(raw_path, raw_frame, error_row, RAW_COLUMNS)
+    return raw_frame
+
+
 def run_one_dataset_pair(
     base: ModuleType,
     dataset_id: int,
@@ -2685,46 +2796,113 @@ def run_one_dataset_pair(
 
         max_rate = max(args.corruption_rates)
         plans: dict[str, CorruptionPlan] = {}
+        plan_errors: dict[str, str] = {}
         for corruption_type in args.corruption_types:
             plan_seed = make_protocol_seed(seed, dataset_id, corruption_type)
-            if corruption_type == "random_addition":
-                plans[corruption_type] = build_random_addition_plan(
-                    clean_edge_index=clean_data.edge_index,
-                    num_nodes=int(clean_data.num_nodes),
-                    max_rate=max_rate,
-                    seed=plan_seed,
+            try:
+                if corruption_type == "random_addition":
+                    plans[corruption_type] = build_random_addition_plan(
+                        clean_edge_index=clean_data.edge_index,
+                        num_nodes=int(clean_data.num_nodes),
+                        max_rate=max_rate,
+                        seed=plan_seed,
+                    )
+                elif corruption_type == "degree_swap":
+                    plans[corruption_type] = build_degree_swap_plan(
+                        clean_edge_index=clean_data.edge_index,
+                        num_nodes=int(clean_data.num_nodes),
+                        max_rate=max_rate,
+                        seed=plan_seed,
+                    )
+                elif corruption_type == "oracle_negative":
+                    plans[corruption_type] = build_oracle_negative_plan(
+                        model=model,
+                        clean_data=clean_data,
+                        layer_inputs=clean_layer_inputs,
+                        directions=directions,
+                        eligible_mask=eligible_mask,
+                        max_rate=max_rate,
+                        seed=plan_seed,
+                        candidate_multiplier=args.oracle_candidate_multiplier,
+                        max_candidates=args.oracle_max_candidates,
+                        chunk_size=args.oracle_chunk_size,
+                    )
+                else:
+                    raise ValueError(f"unknown corruption type: {corruption_type}")
+            except Exception as exception:
+                error_text = "".join(
+                    traceback.format_exception_only(type(exception), exception)
+                ).strip()
+                plan_errors[corruption_type] = error_text
+                # A zero-rate row needs no nonzero corruption plan, so preserve the
+                # clean baseline even when construction for positive rates fails.
+                plans[corruption_type] = CorruptionPlan(
+                    kind=corruption_type,
+                    original_unique_edges=original_unique_edges,
                 )
-            elif corruption_type == "degree_swap":
-                plans[corruption_type] = build_degree_swap_plan(
-                    clean_edge_index=clean_data.edge_index,
-                    num_nodes=int(clean_data.num_nodes),
-                    max_rate=max_rate,
-                    seed=plan_seed,
+                print(
+                    f"[rq4/plan] {DATASET_ID_TO_NAME[dataset_id]} split={selected_split} "
+                    f"seed={seed} {corruption_type} -> ERROR: {error_text}",
+                    file=sys.stderr,
                 )
-            elif corruption_type == "oracle_negative":
-                plans[corruption_type] = build_oracle_negative_plan(
-                    model=model,
-                    clean_data=clean_data,
-                    layer_inputs=clean_layer_inputs,
-                    directions=directions,
-                    eligible_mask=eligible_mask,
-                    max_rate=max_rate,
-                    seed=plan_seed,
-                    candidate_multiplier=args.oracle_candidate_multiplier,
-                    max_candidates=args.oracle_max_candidates,
-                    chunk_size=args.oracle_chunk_size,
-                )
-            else:
-                raise ValueError(f"unknown corruption type: {corruption_type}")
+                if args.fail_fast:
+                    raise
 
         for corruption_type in args.corruption_types:
             plan = plans[corruption_type]
             for rate in args.corruption_rates:
-                corrupted_data, corruption_info = apply_corruption_plan(
-                    clean_data=clean_data,
-                    plan=plan,
-                    rate=rate,
-                )
+                if corruption_type in plan_errors and not math.isclose(
+                    float(rate), 0.0, abs_tol=1e-12
+                ):
+                    raw_frame = _append_error_rows(
+                        raw_path=raw_path,
+                        raw_frame=raw_frame,
+                        experiment_id=experiment_id,
+                        dataset_id=dataset_id,
+                        split=selected_split,
+                        seed=seed,
+                        corruption_types=[corruption_type],
+                        rates=[rate],
+                        gate_modes=args.gate_modes,
+                        error_text=plan_errors[corruption_type],
+                        completed=completed,
+                        force=args.force,
+                    )
+                    continue
+
+                try:
+                    corrupted_data, corruption_info = apply_corruption_plan(
+                        clean_data=clean_data,
+                        plan=plan,
+                        rate=rate,
+                    )
+                except Exception as exception:
+                    error_text = "".join(
+                        traceback.format_exception_only(type(exception), exception)
+                    ).strip()
+                    print(
+                        f"[rq4/corrupt] {DATASET_ID_TO_NAME[dataset_id]} "
+                        f"split={selected_split} seed={seed} {corruption_type}:{rate:g} "
+                        f"-> ERROR: {error_text}",
+                        file=sys.stderr,
+                    )
+                    raw_frame = _append_error_rows(
+                        raw_path=raw_path,
+                        raw_frame=raw_frame,
+                        experiment_id=experiment_id,
+                        dataset_id=dataset_id,
+                        split=selected_split,
+                        seed=seed,
+                        corruption_types=[corruption_type],
+                        rates=[rate],
+                        gate_modes=args.gate_modes,
+                        error_text=error_text,
+                        completed=completed,
+                        force=args.force,
+                    )
+                    if args.fail_fast:
+                        raise
+                    continue
                 if math.isclose(float(rate), 0.0, abs_tol=1e-12):
                     learned_measured = clean_results["LearnedGate"]
                 else:
@@ -2872,27 +3050,20 @@ def run_one_dataset_pair(
         ).strip()
         print(f"{prefix} -> ERROR: {error_text}", file=sys.stderr)
         completed = successful_keys(raw_frame, experiment_id)
-        for corruption_type in args.corruption_types:
-            for rate in args.corruption_rates:
-                for gate_mode in args.gate_modes:
-                    template = _row_template(
-                        experiment_id=experiment_id,
-                        dataset_id=dataset_id,
-                        split=split_index,
-                        seed=seed,
-                        corruption_type=corruption_type,
-                        corruption_rate=rate,
-                        gate_mode=gate_mode,
-                    )
-                    if not args.force and result_key(template) in completed:
-                        continue
-                    error_row = {
-                        **template,
-                        "status": "error",
-                        "error": error_text,
-                        "dataset": DATASET_ID_TO_NAME[dataset_id],
-                    }
-                    raw_frame = append_row(raw_path, raw_frame, error_row, RAW_COLUMNS)
+        raw_frame = _append_error_rows(
+            raw_path=raw_path,
+            raw_frame=raw_frame,
+            experiment_id=experiment_id,
+            dataset_id=dataset_id,
+            split=split_index,
+            seed=seed,
+            corruption_types=args.corruption_types,
+            rates=args.corruption_rates,
+            gate_modes=args.gate_modes,
+            error_text=error_text,
+            completed=completed,
+            force=args.force,
+        )
         if args.fail_fast:
             raise
         return raw_frame, node_frame
@@ -3144,7 +3315,11 @@ def main() -> int:
         if not experiment_ids:
             raise ValueError("no experiment id is available in rq4_raw_runs.csv")
         experiment_id = experiment_ids[-1]
-        created = write_aggregate_csvs(raw_frame, experiment_id, args.results_dir)
+        try:
+            created = write_aggregate_csvs(raw_frame, experiment_id, args.results_dir)
+        except ValueError as error:
+            print(f"[rq4/aggregate] {error}", file=sys.stderr)
+            return 1
         figure_path: Optional[Path] = None
         if not args.no_figure:
             figure_path = generate_rq4_png(
@@ -3218,7 +3393,12 @@ def main() -> int:
                 node_frame=node_frame,
             )
 
-    created = write_aggregate_csvs(raw_frame, experiment_id, args.results_dir)
+    try:
+        created = write_aggregate_csvs(raw_frame, experiment_id, args.results_dir)
+    except ValueError as error:
+        print(f"[rq4/aggregate] {error}", file=sys.stderr)
+        print(f"[rq4/aggregate] raw results remain available at {raw_path}", file=sys.stderr)
+        return 1
     figure_path: Optional[Path] = None
     if not args.no_figure:
         figure_path = generate_rq4_png(
