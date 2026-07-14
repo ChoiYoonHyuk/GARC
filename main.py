@@ -1,15 +1,18 @@
 """
 Run examples
 ------------
-    python main.py 0                  # RomanEmpire
-    python main.py 3 --epochs 500     # Chameleon: filtered directed DAG (default)
-    python main.py 4 --epochs 500     # Squirrel: filtered directed DAG (default)
+    python main.py 0                              # RomanEmpire
+    python main.py 3 --epochs 500 --eval_every 5 # Chameleon: boosted filtered DAG
+    python main.py 4 --epochs 500 --eval_every 5 # Squirrel: boosted filtered DAG
 
 For data ids 3 and 4, the code downloads the official Yandex
 *_filtered_directed.npz file and, by default, removes directed cycles to build a
 custom acyclic (DAG) variant.  This is stricter than the official "filtered"
 benchmark, whose filtering removes duplicate-node leakage but does not require a
-DAG.  Use --wikipedia_graph_mode directed or undirected for ablations.
+DAG.  The default target-only boost keeps that DAG while learning separate
+incoming/outgoing and mixed two-hop views.  Use --wikipedia_boost off for the
+legacy single-GARC path, or --wikipedia_graph_mode directed/undirected for graph
+structure ablations.
 
 Dataset ids are as follows:
 0=RomanEmpire, 1=Minesweeper, 2=AmazonRatings, 3=Chameleon, 4=Squirrel,
@@ -276,6 +279,163 @@ def remove_directed_cycles_dfs(edge_index: Tensor, num_nodes: int) -> Tuple[Tens
     return dag_edge_index, stats
 
 
+
+def remove_directed_cycles_greedy(edge_index: Tensor, num_nodes: int) -> Tuple[Tensor, dict]:
+    """Build a deterministic high-retention DAG with an Eades-style ordering.
+
+    The minimum feedback-arc-set problem is NP-hard.  This label-free heuristic
+    repeatedly peels sinks/sources and otherwise removes the active node with the
+    largest (out-degree - in-degree).  Edges that point forward in the resulting
+    order are retained.  The result is independently verified to be acyclic.
+    """
+    clean, stats = canonicalize_directed_edges(
+        edge_index=edge_index,
+        num_nodes=num_nodes,
+        remove_self_loops=True,
+    )
+    original_device = clean.device
+    num_nodes = int(num_nodes)
+    pairs = clean.detach().to(device='cpu', dtype=torch.long).t().tolist()
+
+    out_neighbors = [set() for _ in range(num_nodes)]
+    in_neighbors = [set() for _ in range(num_nodes)]
+    for src, dst in pairs:
+        src = int(src)
+        dst = int(dst)
+        out_neighbors[src].add(dst)
+        in_neighbors[dst].add(src)
+
+    indegree = [len(in_neighbors[node]) for node in range(num_nodes)]
+    outdegree = [len(out_neighbors[node]) for node in range(num_nodes)]
+    active = bytearray([1]) * num_nodes
+    remaining = num_nodes
+
+    source_heap = [node for node in range(num_nodes) if indegree[node] == 0]
+    sink_heap = [node for node in range(num_nodes) if outdegree[node] == 0]
+    heapq.heapify(source_heap)
+    heapq.heapify(sink_heap)
+    # Lazy max-heap: (-score, node, indegree_snapshot, outdegree_snapshot).
+    score_heap = [
+        (-(outdegree[node] - indegree[node]), node, indegree[node], outdegree[node])
+        for node in range(num_nodes)
+    ]
+    heapq.heapify(score_heap)
+
+    left = []
+    right = []
+
+    def push_state(node: int) -> None:
+        if not active[node]:
+            return
+        if indegree[node] == 0:
+            heapq.heappush(source_heap, node)
+        if outdegree[node] == 0:
+            heapq.heappush(sink_heap, node)
+        heapq.heappush(
+            score_heap,
+            (-(outdegree[node] - indegree[node]), node, indegree[node], outdegree[node]),
+        )
+
+    def pop_valid_zero(heap, degree) -> Optional[int]:
+        while heap:
+            node = heapq.heappop(heap)
+            if active[node] and degree[node] == 0:
+                return int(node)
+        return None
+
+    def pop_valid_score() -> int:
+        while score_heap:
+            neg_score, node, indeg_snapshot, outdeg_snapshot = heapq.heappop(score_heap)
+            del neg_score
+            if (
+                active[node]
+                and indegree[node] == indeg_snapshot
+                and outdegree[node] == outdeg_snapshot
+            ):
+                return int(node)
+        # This fallback is reachable only for a graph with stale heap entries.
+        return min(node for node in range(num_nodes) if active[node])
+
+    def remove_node(node: int) -> None:
+        nonlocal remaining
+        active[node] = 0
+        remaining -= 1
+        for dst in sorted(out_neighbors[node]):
+            if active[dst]:
+                indegree[dst] -= 1
+                push_state(dst)
+        for src in sorted(in_neighbors[node]):
+            if active[src]:
+                outdegree[src] -= 1
+                push_state(src)
+
+    while remaining > 0:
+        node = pop_valid_zero(sink_heap, outdegree)
+        if node is not None:
+            right.append(node)
+            remove_node(node)
+            continue
+
+        node = pop_valid_zero(source_heap, indegree)
+        if node is not None:
+            left.append(node)
+            remove_node(node)
+            continue
+
+        node = pop_valid_score()
+        left.append(node)
+        remove_node(node)
+
+    order = left + list(reversed(right))
+    if len(order) != num_nodes or len(set(order)) != num_nodes:
+        raise RuntimeError("greedy DAG ordering did not contain every node exactly once")
+    position = [0] * num_nodes
+    for rank, node in enumerate(order):
+        position[node] = rank
+
+    retained_pairs = [
+        (int(src), int(dst)) for src, dst in pairs if position[int(src)] < position[int(dst)]
+    ]
+    if retained_pairs:
+        dag_edge_index = torch.tensor(retained_pairs, dtype=torch.long).t().contiguous()
+    else:
+        dag_edge_index = torch.empty((2, 0), dtype=torch.long)
+    dag_edge_index = dag_edge_index.to(original_device)
+
+    verified_order = directed_topological_order(dag_edge_index, num_nodes)
+    stats.update({
+        'cycle_edges_removed': int(len(pairs) - len(retained_pairs)),
+        'output_edges': int(dag_edge_index.size(1)),
+        'topological_nodes': int(len(verified_order)),
+        'dag_strategy': 'greedy',
+    })
+    return dag_edge_index, stats
+
+
+def remove_directed_cycles_auto(edge_index: Tensor, num_nodes: int) -> Tuple[Tensor, dict]:
+    """Choose the higher-retention result of DFS and greedy DAG construction.
+
+    Selection is based only on the number of retained edges.  Labels, node
+    features, and split masks are never inspected.
+    """
+    dfs_edge_index, dfs_stats = remove_directed_cycles_dfs(edge_index, num_nodes)
+    greedy_edge_index, greedy_stats = remove_directed_cycles_greedy(edge_index, num_nodes)
+    if greedy_edge_index.size(1) > dfs_edge_index.size(1):
+        selected_edge_index = greedy_edge_index
+        selected_stats = dict(greedy_stats)
+        selected = 'greedy'
+    else:
+        selected_edge_index = dfs_edge_index
+        selected_stats = dict(dfs_stats)
+        selected = 'dfs'
+    selected_stats.update({
+        'dag_strategy': f'auto:{selected}',
+        'dfs_output_edges': int(dfs_edge_index.size(1)),
+        'greedy_output_edges': int(greedy_edge_index.size(1)),
+    })
+    return selected_edge_index, selected_stats
+
+
 def prepare_graph_structure(data, args: argparse.Namespace) -> dict:
     """Apply graph-structure policy and return preprocessing diagnostics.
 
@@ -298,10 +458,22 @@ def prepare_graph_structure(data, args: argparse.Namespace) -> dict:
 
     mode = str(args.wikipedia_graph_mode).lower()
     if mode == 'dag':
-        data.edge_index, stats = remove_directed_cycles_dfs(
-            data.edge_index,
-            num_nodes=data.num_nodes,
-        )
+        strategy = str(getattr(args, 'wikipedia_dag_strategy', 'auto')).lower()
+        if strategy == 'dfs':
+            data.edge_index, stats = remove_directed_cycles_dfs(
+                data.edge_index, num_nodes=data.num_nodes
+            )
+            stats['dag_strategy'] = 'dfs'
+        elif strategy == 'greedy':
+            data.edge_index, stats = remove_directed_cycles_greedy(
+                data.edge_index, num_nodes=data.num_nodes
+            )
+        elif strategy == 'auto':
+            data.edge_index, stats = remove_directed_cycles_auto(
+                data.edge_index, num_nodes=data.num_nodes
+            )
+        else:
+            raise ValueError(f"unknown wikipedia_dag_strategy: {strategy!r}")
         stats['mode'] = 'dag'
         return stats
 
@@ -400,7 +572,11 @@ class FilteredWikipediaDataset:
         return self.data
 
 
-def load_dataset(data_id: int, device: Optional[torch.device] = None):
+def load_dataset(
+    data_id: int,
+    device: Optional[torch.device] = None,
+    split_idx: int = 0,
+):
     if data_id == 0:
         dataset = HeterophilousGraphDataset(root='/tmp/RomanEmpire', name='Roman-empire')
     elif data_id == 1:
@@ -425,9 +601,15 @@ def load_dataset(data_id: int, device: Optional[torch.device] = None):
         data = data.to(device)
 
     if data.train_mask.dim() == 2:
-        data.train_mask = data.train_mask[:, 0]
-        data.val_mask = data.val_mask[:, 0]
-        data.test_mask = data.test_mask[:, 0]
+        split_idx = int(split_idx)
+        num_splits = int(data.train_mask.size(1))
+        if not 0 <= split_idx < num_splits:
+            raise ValueError(
+                f"split_idx={split_idx} is outside [0, {num_splits}) for data_id={data_id}"
+            )
+        data.train_mask = data.train_mask[:, split_idx]
+        data.val_mask = data.val_mask[:, split_idx]
+        data.test_mask = data.test_mask[:, split_idx]
     return dataset, data
 
 # -----------------------------------------------------------------------------
@@ -2269,7 +2451,9 @@ def parse_args() -> argparse.Namespace:
     parser = argparse.ArgumentParser(description="GARC: Graph Anti-Reflection Coating")
     parser.add_argument('data', type=int, help='0=RomanEmpire,1=Minesweeper,2=AmazonRatings,3=Chameleon,4=Squirrel,5=Actor,6=Cornell,7=Texas,else=Wisconsin')
     parser.add_argument('--device', type=str, default='cuda' if torch.cuda.is_available() else 'cpu')
+    parser.add_argument('--cpu_threads', type=int, default=4, help='CPU threads for the Wikipedia boost; <=0 keeps PyTorch default')
     parser.add_argument('--seed', type=int, default=42)
+    parser.add_argument('--split', type=int, default=0, help='official split column when masks contain multiple splits')
 
     parser.add_argument('--epochs', type=int, default=1000)
     parser.add_argument('--patience', type=int, default=200)
@@ -2313,10 +2497,43 @@ def parse_args() -> argparse.Namespace:
         default='dag',
         choices=['dag', 'directed', 'undirected'],
         help=(
-            'graph structure for Chameleon/Squirrel: dag removes self-loops and DFS back-edges; '
+            'graph structure for Chameleon/Squirrel: dag removes self-loops/cycle edges; '
             'directed keeps the official filtered directed graph; undirected symmetrizes it'
         ),
     )
+    parser.add_argument(
+        '--wikipedia_dag_strategy',
+        type=str,
+        default='auto',
+        choices=['auto', 'dfs', 'greedy'],
+        help='DAG construction for ids 3/4; auto keeps the higher-retention label-free candidate',
+    )
+    parser.add_argument(
+        '--wikipedia_boost',
+        type=str,
+        default='auto',
+        choices=['auto', 'off'],
+        help='enable the Chameleon/Squirrel-only directed DAG expert and validation-selected ensemble',
+    )
+    parser.add_argument('--wikipedia_hidden', type=int, default=-1, help='directed DAG expert width; auto if negative')
+    parser.add_argument('--wikipedia_adj_rank', type=int, default=-1, help='low-rank adjacency-view width; auto if negative')
+    parser.add_argument('--wikipedia_dropout', type=float, default=-1.0)
+    parser.add_argument('--wikipedia_input_dropout', type=float, default=-1.0)
+    parser.add_argument('--wikipedia_channel_dropout', type=float, default=-1.0)
+    parser.add_argument('--wikipedia_lr', type=float, default=-1.0)
+    parser.add_argument('--wikipedia_weight_decay', type=float, default=-1.0)
+    parser.add_argument('--wikipedia_ens_loss_weight', type=float, default=-1.0)
+    parser.add_argument('--wikipedia_tfidf', type=str, default='auto', choices=['auto', 'on', 'off'])
+    parser.add_argument('--wikipedia_stack_step', type=float, default=0.25)
+    parser.add_argument('--wikipedia_stack_max_candidates', type=int, default=128)
+    parser.add_argument('--wikipedia_prior', type=str, default='auto', choices=['auto', 'off'])
+    parser.add_argument('--wikipedia_prior_steps', type=str, default='1,2,4')
+    parser.add_argument('--wikipedia_prior_alpha', type=str, default='0.05,0.10,0.20')
+    parser.add_argument('--wikipedia_prior_blend', type=str, default='0.10,0.20,0.35,0.50')
+    parser.add_argument('--wikipedia_prior_topk', type=int, default=6)
+    parser.add_argument('--wikipedia_ema', type=str, default='auto', choices=['auto', 'off'])
+    parser.add_argument('--wikipedia_ema_decay', type=float, default=-1.0)
+    parser.add_argument('--wikipedia_ema_start', type=int, default=-1)
     parser.add_argument('--save_path', type=str, default='', help='optional path to save best model state_dict')
 
     parser.add_argument('--homo_aux', type=str, default='auto', choices=['auto', 'off'], help='enable Planetoid-only auxiliary heads')
@@ -3691,12 +3908,1089 @@ def run_homophily_post_refinement(
         homo_models.load_state_dict(base_homo_state)
     return candidates
 
+
+# -----------------------------------------------------------------------------
+# Chameleon/Squirrel filtered-DAG boost (data ids 3 and 4 only)
+# -----------------------------------------------------------------------------
+
+def _set_if_default(args: argparse.Namespace, name: str, old_default, new_value) -> None:
+    """Apply a target profile without overriding an explicit non-default value."""
+    if getattr(args, name) == old_default:
+        setattr(args, name, new_value)
+
+
+def apply_wikipedia_profile(args: argparse.Namespace) -> None:
+    """Fill high-accuracy defaults only for filtered Chameleon/Squirrel."""
+    if int(args.data) not in (3, 4) or args.wikipedia_boost == 'off':
+        return
+
+    if int(args.data) == 3:  # Chameleon
+        main_hidden, wiki_hidden, adj_rank = 112, 144, 96
+        dropout, input_dropout, channel_dropout = 0.40, 0.12, 0.10
+        lr, wiki_lr, wd = 2.5e-3, 3.0e-3, 8e-4
+        dropedge, label_smooth = 0.00, 0.05
+        ema_decay, ema_start = 0.995, 40
+    else:  # Squirrel
+        main_hidden, wiki_hidden, adj_rank = 128, 176, 128
+        dropout, input_dropout, channel_dropout = 0.48, 0.18, 0.14
+        lr, wiki_lr, wd = 2.0e-3, 2.5e-3, 1.2e-3
+        dropedge, label_smooth = 0.00, 0.07
+        ema_decay, ema_start = 0.996, 60
+
+    _set_if_default(args, 'hidden', 64, main_hidden)
+    _set_if_default(args, 'layers', 2, 3)
+    _set_if_default(args, 'ports', 4, 6)
+    _set_if_default(args, 'dropout', 0.5, dropout)
+    _set_if_default(args, 'dropedge', 0.0, dropedge)
+    _set_if_default(args, 'label_smooth', 0.0, label_smooth)
+    _set_if_default(args, 'lr', 1e-3, lr)
+    _set_if_default(args, 'weight_decay', 5e-4, wd)
+    _set_if_default(args, 'gamma_init', 0.2, 0.30)
+    _set_if_default(args, 'beta_init', 0.5, 0.60)
+    _set_if_default(args, 'lambda0', 1.0, 0.80)
+
+    if args.wikipedia_hidden < 0:
+        args.wikipedia_hidden = wiki_hidden
+    if args.wikipedia_adj_rank < 0:
+        args.wikipedia_adj_rank = adj_rank
+    if args.wikipedia_dropout < 0:
+        args.wikipedia_dropout = dropout
+    if args.wikipedia_input_dropout < 0:
+        args.wikipedia_input_dropout = input_dropout
+    if args.wikipedia_channel_dropout < 0:
+        args.wikipedia_channel_dropout = channel_dropout
+    if args.wikipedia_lr < 0:
+        args.wikipedia_lr = wiki_lr
+    if args.wikipedia_weight_decay < 0:
+        args.wikipedia_weight_decay = wd
+    if args.wikipedia_ens_loss_weight < 0:
+        args.wikipedia_ens_loss_weight = 0.50
+    if args.wikipedia_ema_decay < 0:
+        args.wikipedia_ema_decay = ema_decay
+    if args.wikipedia_ema_start < 0:
+        args.wikipedia_ema_start = ema_start
+
+    args.wikipedia_hidden = max(16, int(args.wikipedia_hidden))
+    args.wikipedia_adj_rank = max(0, int(args.wikipedia_adj_rank))
+    args.wikipedia_dropout = min(max(float(args.wikipedia_dropout), 0.0), 0.95)
+    args.wikipedia_input_dropout = min(max(float(args.wikipedia_input_dropout), 0.0), 0.95)
+    args.wikipedia_channel_dropout = min(max(float(args.wikipedia_channel_dropout), 0.0), 0.95)
+    args.wikipedia_lr = max(float(args.wikipedia_lr), 1e-6)
+    args.wikipedia_weight_decay = max(float(args.wikipedia_weight_decay), 0.0)
+    args.wikipedia_ens_loss_weight = max(float(args.wikipedia_ens_loss_weight), 0.0)
+    args.wikipedia_stack_step = min(max(float(args.wikipedia_stack_step), 1e-3), 1.0)
+    args.wikipedia_stack_max_candidates = max(1, int(args.wikipedia_stack_max_candidates))
+    args.wikipedia_prior_topk = max(1, int(args.wikipedia_prior_topk))
+    args.wikipedia_ema_decay = min(max(float(args.wikipedia_ema_decay), 0.0), 0.9999)
+    args.wikipedia_ema_start = max(1, int(args.wikipedia_ema_start))
+
+
+@torch.no_grad()
+def prepare_wikipedia_feature_view(x: Tensor, args: argparse.Namespace) -> Tuple[Tensor, dict]:
+    """Create a stable raw/TF-IDF feature view without reading any labels."""
+    x = sanitize_features(x)
+    n, f = x.shape
+    nonnegative = bool((x >= -1e-8).all().item())
+    density = float((x.abs() > 1e-12).float().mean().item()) if x.numel() else 0.0
+    raw_l2 = F.normalize(x, p=2, dim=-1, eps=1e-12)
+
+    tfidf_mode = str(args.wikipedia_tfidf).lower()
+    use_tfidf = tfidf_mode == 'on' or (
+        tfidf_mode == 'auto' and nonnegative and f >= 64 and density <= 0.80
+    )
+    if use_tfidf:
+        x_nonneg = x.clamp_min(0.0)
+        document_frequency = (x_nonneg > 0).to(x.dtype).sum(dim=0, keepdim=True)
+        idf = torch.log((float(n) + 1.0) / (document_frequency + 1.0)) + 1.0
+        tfidf = F.normalize(x_nonneg * idf, p=2, dim=-1, eps=1e-12)
+        view = torch.cat([raw_l2, tfidf], dim=-1).contiguous()
+        mode = 'raw_l2+tfidf_l2'
+    else:
+        mean = x.mean(dim=0, keepdim=True)
+        std = x.std(dim=0, unbiased=False, keepdim=True).clamp_min(1e-6)
+        standardized = torch.clamp((x - mean) / std, min=-8.0, max=8.0)
+        standardized = F.normalize(standardized, p=2, dim=-1, eps=1e-12)
+        view = torch.cat([raw_l2, standardized], dim=-1).contiguous()
+        mode = 'raw_l2+standardized_l2'
+
+    return view, {
+        'mode': mode,
+        'raw_dim': int(f),
+        'output_dim': int(view.size(1)),
+        'density': float(density),
+        'nonnegative': bool(nonnegative),
+    }
+
+
+@torch.no_grad()
+def build_wikipedia_structure_features(
+    edge_index: Tensor,
+    num_nodes: int,
+    dtype: torch.dtype,
+) -> Tensor:
+    """Degree and topological-position features derived only from the retained DAG."""
+    num_nodes = int(num_nodes)
+    device = edge_index.device
+    src, dst = edge_index
+    one = torch.ones(edge_index.size(1), device=device, dtype=dtype)
+    indegree = torch.zeros(num_nodes, device=device, dtype=dtype)
+    outdegree = torch.zeros(num_nodes, device=device, dtype=dtype)
+    if edge_index.numel() > 0:
+        indegree.index_add_(0, dst, one)
+        outdegree.index_add_(0, src, one)
+
+    try:
+        order = directed_topological_order(edge_index, num_nodes)
+    except ValueError:
+        # The boost is designed for DAG mode, but directed/undirected ablations
+        # remain executable with neutral order/depth features.
+        order = list(range(num_nodes))
+
+    pairs = edge_index.detach().to(device='cpu', dtype=torch.long).t().tolist()
+    adjacency = [[] for _ in range(num_nodes)]
+    for u, v in pairs:
+        adjacency[int(u)].append(int(v))
+    for neighbors in adjacency:
+        neighbors.sort()
+
+    rank = [0] * num_nodes
+    for pos, node in enumerate(order):
+        rank[int(node)] = pos
+    forward_depth = [0] * num_nodes
+    for node in order:
+        for neighbor in adjacency[int(node)]:
+            forward_depth[neighbor] = max(forward_depth[neighbor], forward_depth[int(node)] + 1)
+    backward_depth = [0] * num_nodes
+    for node in reversed(order):
+        if adjacency[int(node)]:
+            backward_depth[int(node)] = max(
+                backward_depth[int(node)],
+                1 + max(backward_depth[neighbor] for neighbor in adjacency[int(node)]),
+            )
+
+    denom_rank = float(max(1, num_nodes - 1))
+    max_forward = float(max(1, max(forward_depth, default=0)))
+    max_backward = float(max(1, max(backward_depth, default=0)))
+    rank_t = torch.tensor(rank, device=device, dtype=dtype) / denom_rank
+    fdepth_t = torch.tensor(forward_depth, device=device, dtype=dtype) / max_forward
+    bdepth_t = torch.tensor(backward_depth, device=device, dtype=dtype) / max_backward
+    total_degree = indegree + outdegree
+    balance = (outdegree - indegree) / (total_degree + 1.0)
+
+    features = torch.stack([
+        torch.log1p(indegree),
+        torch.log1p(outdegree),
+        torch.log1p(total_degree),
+        balance,
+        (indegree == 0).to(dtype),
+        (outdegree == 0).to(dtype),
+        rank_t * 2.0 - 1.0,
+        fdepth_t,
+        bdepth_t,
+    ], dim=-1)
+    mean = features.mean(dim=0, keepdim=True)
+    std = features.std(dim=0, unbiased=False, keepdim=True).clamp_min(1e-6)
+    return torch.nan_to_num((features - mean) / std, nan=0.0, posinf=0.0, neginf=0.0)
+
+
+class WikipediaDAGExpert(nn.Module):
+    """Direction-separated multi-hop expert for the filtered Wikipedia DAGs.
+
+    It never adds an edge.  Incoming and outgoing operators are evaluated from
+    the same retained directed links, and mixed two-hop channels are represented
+    as feature transforms rather than materialized shortcut edges.
+    """
+
+    CHANNELS = (
+        'ego', 'in1', 'out1', 'in2', 'out2', 'in_out', 'out_in',
+        'ego_minus_in', 'ego_minus_out', 'in_minus_out',
+    )
+
+    def __init__(
+        self,
+        in_dim: int,
+        hidden_dim: int,
+        num_classes: int,
+        num_nodes: int,
+        struct_dim: int,
+        adj_rank: int,
+        dropout: float,
+        input_dropout: float,
+        channel_dropout: float,
+    ):
+        super().__init__()
+        self.hidden_dim = int(hidden_dim)
+        self.dropout = float(dropout)
+        self.input_dropout = float(input_dropout)
+        self.channel_dropout = float(channel_dropout)
+        self.num_channels = len(self.CHANNELS)
+        self.adj_rank = max(0, int(adj_rank))
+
+        self.encoder = nn.Linear(in_dim, hidden_dim)
+        self.encoder_norm = nn.LayerNorm(hidden_dim)
+        self.channel_weight = nn.Parameter(torch.empty(self.num_channels, hidden_dim, hidden_dim))
+        self.channel_bias = nn.Parameter(torch.zeros(self.num_channels, hidden_dim))
+        att_hidden = max(16, hidden_dim // 2)
+        self.att1 = nn.Linear(hidden_dim, att_hidden)
+        self.att2 = nn.Linear(att_hidden, 1)
+        self.hop_bias = nn.Parameter(torch.zeros(self.num_channels))
+
+        if self.adj_rank > 0:
+            self.node_basis = nn.Parameter(torch.empty(num_nodes, self.adj_rank))
+            self.adj_proj = nn.Linear(4 * self.adj_rank, hidden_dim)
+        else:
+            self.register_parameter('node_basis', None)
+            self.adj_proj = None
+        self.struct_proj = nn.Linear(struct_dim, hidden_dim)
+
+        self.fuse = nn.Sequential(
+            nn.Linear(6 * hidden_dim, 2 * hidden_dim),
+            nn.LayerNorm(2 * hidden_dim),
+            nn.GELU(),
+            nn.Dropout(dropout),
+            nn.Linear(2 * hidden_dim, hidden_dim),
+            nn.LayerNorm(hidden_dim),
+            nn.GELU(),
+        )
+        self.dir_head = nn.Linear(hidden_dim, num_classes)
+        self.mlp = nn.Sequential(
+            nn.Linear(in_dim, hidden_dim),
+            nn.LayerNorm(hidden_dim),
+            nn.GELU(),
+            nn.Dropout(dropout),
+            nn.Linear(hidden_dim, hidden_dim),
+            nn.GELU(),
+            nn.Dropout(dropout),
+            nn.Linear(hidden_dim, num_classes),
+        )
+        self.last_attention: Optional[Tensor] = None
+        self.reset_parameters()
+
+    def reset_parameters(self) -> None:
+        nn.init.xavier_uniform_(self.encoder.weight)
+        nn.init.zeros_(self.encoder.bias)
+        for channel in range(self.num_channels):
+            nn.init.xavier_uniform_(self.channel_weight[channel])
+        nn.init.zeros_(self.channel_bias)
+        nn.init.xavier_uniform_(self.att1.weight)
+        nn.init.zeros_(self.att1.bias)
+        nn.init.xavier_uniform_(self.att2.weight)
+        nn.init.zeros_(self.att2.bias)
+        with torch.no_grad():
+            # Prefer ego/one-hop channels at initialization while still allowing
+            # validation/training to discover deeper mixed operators.
+            init_bias = torch.tensor(
+                [0.80, 0.35, 0.35, 0.05, 0.05, 0.15, 0.15, 0.0, 0.0, 0.0],
+                dtype=self.hop_bias.dtype,
+                device=self.hop_bias.device,
+            )
+            self.hop_bias.copy_(init_bias)
+        if self.node_basis is not None:
+            nn.init.normal_(self.node_basis, mean=0.0, std=1.0 / math.sqrt(max(1, self.adj_rank)))
+            nn.init.xavier_uniform_(self.adj_proj.weight)
+            nn.init.zeros_(self.adj_proj.bias)
+        nn.init.xavier_uniform_(self.struct_proj.weight)
+        nn.init.zeros_(self.struct_proj.bias)
+        for module in self.fuse:
+            if isinstance(module, nn.Linear):
+                nn.init.xavier_uniform_(module.weight)
+                nn.init.zeros_(module.bias)
+        for module in self.mlp:
+            if isinstance(module, nn.Linear):
+                nn.init.xavier_uniform_(module.weight)
+                nn.init.zeros_(module.bias)
+        nn.init.xavier_uniform_(self.dir_head.weight)
+        nn.init.zeros_(self.dir_head.bias)
+
+    def _propagate_channels(
+        self,
+        z0: Tensor,
+        edge_index: Tensor,
+        in_weight: Tensor,
+        reverse_edge_index: Tensor,
+        out_weight: Tensor,
+    ) -> Tensor:
+        in1 = propagate_weighted(z0, edge_index, in_weight)
+        out1 = propagate_weighted(z0, reverse_edge_index, out_weight)
+        in2 = propagate_weighted(in1, edge_index, in_weight)
+        out2 = propagate_weighted(out1, reverse_edge_index, out_weight)
+        in_out = propagate_weighted(out1, edge_index, in_weight)
+        out_in = propagate_weighted(in1, reverse_edge_index, out_weight)
+        return torch.stack([
+            z0,
+            in1,
+            out1,
+            in2,
+            out2,
+            in_out,
+            out_in,
+            z0 - in1,
+            z0 - out1,
+            in1 - out1,
+        ], dim=1)
+
+    def _adjacency_view(
+        self,
+        edge_index: Tensor,
+        in_weight: Tensor,
+        reverse_edge_index: Tensor,
+        out_weight: Tensor,
+    ) -> Tensor:
+        if self.node_basis is None or self.adj_proj is None:
+            raise RuntimeError('adjacency view requested while adj_rank=0')
+        basis = self.node_basis
+        in1 = propagate_weighted(basis, edge_index, in_weight)
+        out1 = propagate_weighted(basis, reverse_edge_index, out_weight)
+        mixed = 0.5 * (
+            propagate_weighted(out1, edge_index, in_weight)
+            + propagate_weighted(in1, reverse_edge_index, out_weight)
+        )
+        return F.gelu(self.adj_proj(torch.cat([basis, in1, out1, mixed], dim=-1)))
+
+    def forward_heads(
+        self,
+        x: Tensor,
+        edge_index: Tensor,
+        in_weight: Tensor,
+        reverse_edge_index: Tensor,
+        out_weight: Tensor,
+        structure_features: Tensor,
+    ) -> dict:
+        x_drop = F.dropout(x, p=self.input_dropout, training=self.training)
+        z0 = F.gelu(self.encoder_norm(self.encoder(x_drop)))
+        channels = self._propagate_channels(
+            z0, edge_index, in_weight, reverse_edge_index, out_weight
+        )
+        transformed = torch.einsum('nki,koi->nko', channels, self.channel_weight)
+        transformed = F.gelu(transformed + self.channel_bias.unsqueeze(0))
+
+        att_logits = self.att2(torch.tanh(self.att1(transformed))).squeeze(-1)
+        att_logits = att_logits + self.hop_bias.unsqueeze(0)
+        if self.training and self.channel_dropout > 0.0:
+            keep = torch.rand_like(att_logits) >= self.channel_dropout
+            keep[:, 0] = True  # always preserve the ego channel
+            att_logits = att_logits.masked_fill(~keep, -1e4)
+        attention = torch.softmax(att_logits, dim=1)
+        self.last_attention = attention.detach()
+
+        att_pool = (attention.unsqueeze(-1) * transformed).sum(dim=1)
+        max_pool = transformed.max(dim=1).values
+        mean_pool = transformed.mean(dim=1)
+
+        if self.node_basis is not None and self.adj_proj is not None:
+            adj_view = self._adjacency_view(
+                edge_index, in_weight, reverse_edge_index, out_weight
+            )
+        else:
+            adj_view = z0.new_zeros(z0.shape)
+        struct_view = F.gelu(self.struct_proj(structure_features))
+
+        fused = self.fuse(torch.cat([
+            z0, att_pool, max_pool, mean_pool, adj_view, struct_view
+        ], dim=-1))
+        fused = F.dropout(fused, p=self.dropout, training=self.training)
+        return {
+            'wiki_dir': self.dir_head(fused),
+            'wiki_mlp': self.mlp(x_drop),
+        }
+
+    @torch.no_grad()
+    def diagnostics(self) -> dict:
+        if self.last_attention is None:
+            return {}
+        mean_attention = self.last_attention.mean(dim=0).detach().cpu()
+        return {
+            f'att_{name}': float(mean_attention[idx].item())
+            for idx, name in enumerate(self.CHANNELS)
+        }
+
+
+class WikipediaBoostModel(nn.Module):
+    """Two directional GARC views plus a higher-order DAG expert."""
+
+    def __init__(
+        self,
+        in_dim: int,
+        hidden_dim: int,
+        wiki_hidden: int,
+        num_classes: int,
+        num_nodes: int,
+        struct_dim: int,
+        args: argparse.Namespace,
+    ):
+        super().__init__()
+
+        def make_garc() -> GARCNet:
+            return GARCNet(
+                in_dim=in_dim,
+                hidden_dim=hidden_dim,
+                num_classes=num_classes,
+                layers=args.layers,
+                ports=args.ports,
+                dropout=args.dropout,
+                bz=args.bz,
+                b_soft=args.b_soft,
+                delta_max=args.delta_max,
+                gamma_max=args.gamma_max,
+                gamma_init=args.gamma_init,
+                lambda0=args.lambda0,
+                eps_g=args.eps_g,
+                beta_init=args.beta_init,
+                detune_hidden=args.detune_hidden,
+                fixed_quarter=args.fixed_quarter,
+                no_contrast=args.no_contrast,
+                no_participation=args.no_participation,
+            )
+
+        self.garc_in = make_garc()
+        self.garc_out = make_garc()
+        self.expert = WikipediaDAGExpert(
+            in_dim=in_dim,
+            hidden_dim=wiki_hidden,
+            num_classes=num_classes,
+            num_nodes=num_nodes,
+            struct_dim=struct_dim,
+            adj_rank=args.wikipedia_adj_rank,
+            dropout=args.wikipedia_dropout,
+            input_dropout=args.wikipedia_input_dropout,
+            channel_dropout=args.wikipedia_channel_dropout,
+        )
+
+    def forward_heads(
+        self,
+        x: Tensor,
+        garc_edge_index: Tensor,
+        expert_edge_index: Tensor,
+        in_weight: Tensor,
+        reverse_garc_edge_index: Tensor,
+        reverse_expert_edge_index: Tensor,
+        out_weight: Tensor,
+        structure_features: Tensor,
+    ) -> dict:
+        heads = {
+            'garc_in': self.garc_in(x, garc_edge_index),
+            'garc_out': self.garc_out(x, reverse_garc_edge_index),
+        }
+        heads.update(self.expert.forward_heads(
+            x=x,
+            edge_index=expert_edge_index,
+            in_weight=in_weight,
+            reverse_edge_index=reverse_expert_edge_index,
+            out_weight=out_weight,
+            structure_features=structure_features,
+        ))
+        return heads
+
+    def regularization_terms(
+        self,
+        edge_index: Tensor,
+        reverse_edge_index: Tensor,
+        eta_range: float,
+        tau_cap: float,
+        tau_kappa: float,
+    ) -> Tuple[Tensor, Tensor]:
+        in_imp, in_ac = self.garc_in.regularization_terms(
+            edge_index=edge_index,
+            eta_range=eta_range,
+            tau_cap=tau_cap,
+            tau_kappa=tau_kappa,
+        )
+        out_imp, out_ac = self.garc_out.regularization_terms(
+            edge_index=reverse_edge_index,
+            eta_range=eta_range,
+            tau_cap=tau_cap,
+            tau_kappa=tau_kappa,
+        )
+        return 0.5 * (in_imp + out_imp), 0.5 * (in_ac + out_ac)
+
+    @torch.no_grad()
+    def diagnostics(self) -> dict:
+        out = {}
+        for prefix, module in (('in', self.garc_in), ('out', self.garc_out)):
+            for key, value in module.diagnostics().items():
+                out[f'{prefix}_{key}'] = value
+        out.update(self.expert.diagnostics())
+        return out
+
+
+@torch.no_grad()
+def _propagate_wikipedia_mixed(
+    x: Tensor,
+    edge_index: Tensor,
+    in_weight: Tensor,
+    reverse_edge_index: Tensor,
+    out_weight: Tensor,
+    mode: str,
+) -> Tensor:
+    mode = str(mode).lower()
+    in_then_out = propagate_weighted(
+        propagate_weighted(x, edge_index, in_weight),
+        reverse_edge_index,
+        out_weight,
+    )
+    out_then_in = propagate_weighted(
+        propagate_weighted(x, reverse_edge_index, out_weight),
+        edge_index,
+        in_weight,
+    )
+    if mode == 'inout':
+        return in_then_out
+    if mode == 'outin':
+        return out_then_in
+    if mode == 'mixed':
+        return 0.5 * (in_then_out + out_then_in)
+    raise ValueError(f'unknown mixed propagation mode: {mode!r}')
+
+
+@torch.no_grad()
+def prepare_wikipedia_priors(
+    args: argparse.Namespace,
+    data,
+    raw_x: Tensor,
+    num_classes: int,
+    in_weight: Tensor,
+    reverse_edge_index: Tensor,
+    out_weight: Tensor,
+) -> list:
+    """Train-label-only priors for validation-selected target postprocessing."""
+    if args.wikipedia_prior == 'off':
+        return []
+
+    priors = []
+    labels = one_hot_labels(data.y, num_classes, dtype=data.x.dtype)
+    train_mask = data.train_mask.bool()
+    zero_seed = torch.zeros_like(labels)
+    zero_seed[train_mask] = labels[train_mask]
+
+    for mode in ('mixed', 'inout', 'outin'):
+        for steps in parse_int_grid(args.wikipedia_prior_steps, (1, 2, 4)):
+            for alpha in parse_float_grid(args.wikipedia_prior_alpha, (0.05, 0.10, 0.20)):
+                h0 = zero_seed
+                h = zero_seed.clone()
+                for _ in range(max(0, int(steps))):
+                    propagated = _propagate_wikipedia_mixed(
+                        h,
+                        data.edge_index,
+                        in_weight,
+                        reverse_edge_index,
+                        out_weight,
+                        mode=mode,
+                    )
+                    h = (1.0 - float(alpha)) * propagated + float(alpha) * h0
+                    h[train_mask] = labels[train_mask]
+                priors.append((
+                    f'daglp:{mode}:s{int(steps)}:a{float(alpha):g}',
+                    normalize_probability_rows(h),
+                ))
+
+    # Feature-only teachers are useful when cycle removal makes the graph sparse.
+    data.homo_raw_x = raw_x
+    for temperature in (0.05, 0.10, 0.20, 0.50):
+        priors.append((
+            f'featproto:T{temperature:g}',
+            build_feature_prototype_prior(
+                data, num_classes, temperature=temperature, tfidf=False
+            ),
+        ))
+        if bool((raw_x >= -1e-8).all().item()):
+            priors.append((
+                f'tfidfproto:T{temperature:g}',
+                build_feature_prototype_prior(
+                    data, num_classes, temperature=temperature, tfidf=True
+                ),
+            ))
+
+    if bool((raw_x >= -1e-8).all().item()):
+        for nb_alpha in (0.1, 1.0):
+            for temperature in (1.0, 2.0, 4.0):
+                priors.append((
+                    f'mnb:a{nb_alpha:g}:T{temperature:g}',
+                    build_multinomial_nb_prior(
+                        data,
+                        num_classes,
+                        alpha=nb_alpha,
+                        temperature=temperature,
+                        binary=False,
+                    ),
+                ))
+                priors.append((
+                    f'bmnb:a{nb_alpha:g}:T{temperature:g}',
+                    build_multinomial_nb_prior(
+                        data,
+                        num_classes,
+                        alpha=nb_alpha,
+                        temperature=temperature,
+                        binary=True,
+                    ),
+                ))
+    return priors
+
+
+@torch.no_grad()
+def select_wikipedia_candidate(
+    logits_by_name: dict,
+    data,
+    args: argparse.Namespace,
+    priors: Optional[list],
+) -> Tuple[float, float, float, dict, str]:
+    """Validation-select heads, direction-aware stacks, and train-label priors."""
+    candidates = []
+    names = list(logits_by_name.keys())
+    logits_list = [logits_by_name[name] for name in names]
+    probs_list = [torch.softmax(logits, dim=-1) for logits in logits_list]
+
+    for name, logits in logits_by_name.items():
+        candidates.append(_candidate_stats(name, logits, data))
+
+    weights_grid = _simplex_weight_grid(
+        len(names),
+        step=args.wikipedia_stack_step,
+        max_candidates=args.wikipedia_stack_max_candidates,
+    )
+    for weights in weights_grid:
+        active = [(name, weight) for name, weight in zip(names, weights) if weight > 1e-12]
+        if len(active) < 2:
+            continue
+        tag = '+'.join(f'{name}{weight:.2g}' for name, weight in active)
+        logit_mix = sum(
+            float(weight) * logits
+            for weight, logits in zip(weights, logits_list)
+            if weight > 0.0
+        )
+        prob_mix = sum(
+            float(weight) * probs
+            for weight, probs in zip(weights, probs_list)
+            if weight > 0.0
+        )
+        candidates.append(_candidate_stats(f'stack:logit:{tag}', logit_mix, data))
+        candidates.append(_candidate_stats(
+            f'stack:prob:{tag}', normalize_probability_rows(prob_mix), data
+        ))
+
+    if len(probs_list) >= 2:
+        probs = torch.stack(probs_list, dim=0)
+        entropy = -(probs.clamp_min(1e-12) * probs.clamp_min(1e-12).log()).sum(dim=-1)
+        confidence = 1.0 - entropy / math.log(max(2, probs.size(-1)))
+        for temperature in (0.05, 0.10, 0.20):
+            node_weight = torch.softmax(confidence / temperature, dim=0)
+            mixed = (node_weight.unsqueeze(-1) * probs).sum(dim=0)
+            candidates.append(_candidate_stats(
+                f'stack:confidence:T{temperature:g}',
+                normalize_probability_rows(mixed),
+                data,
+            ))
+
+    best = max(candidates, key=lambda item: (item[3], item[2]))
+    if priors:
+        top_bases = sorted(
+            candidates, key=lambda item: (item[3], item[2]), reverse=True
+        )[:args.wikipedia_prior_topk]
+        blends = parse_float_grid(args.wikipedia_prior_blend, (0.10, 0.20, 0.35, 0.50))
+        for base_name, base_scores, _, _, _ in top_bases:
+            base_probs = scores_to_probs(base_scores)
+            log_base = torch.log(base_probs.clamp_min(1e-12))
+            for prior_name, prior in priors:
+                prior = normalize_probability_rows(prior)
+                log_prior = torch.log(prior.clamp_min(1e-12))
+                for blend in blends:
+                    blend = float(blend)
+                    if not 0.0 <= blend <= 1.0:
+                        raise ValueError('wikipedia_prior_blend values must be in [0,1]')
+                    arithmetic = normalize_probability_rows(
+                        (1.0 - blend) * base_probs + blend * prior
+                    )
+                    cand = _candidate_stats(
+                        f'{base_name}+mix:{prior_name}:b{blend:g}', arithmetic, data
+                    )
+                    if (cand[3], cand[2]) > (best[3], best[2]):
+                        best = cand
+                    geometric = normalize_probability_rows(torch.exp(
+                        (1.0 - blend) * log_base + blend * log_prior
+                    ))
+                    cand = _candidate_stats(
+                        f'{base_name}+poe:{prior_name}:b{blend:g}', geometric, data
+                    )
+                    if (cand[3], cand[2]) > (best[3], best[2]):
+                        best = cand
+
+    best_name, _, train_acc, val_acc, test_acc = best
+    diag = {}
+    for name, logits in logits_by_name.items():
+        diag[f'{name}_val'] = accuracy(logits, data.y, data.val_mask)
+        diag[f'{name}_test'] = accuracy(logits, data.y, data.test_mask)
+    diag['raw_val'] = diag.get('garc_in_val', val_acc)
+    diag['raw_test'] = diag.get('garc_in_test', test_acc)
+    return train_acc, val_acc, test_acc, diag, best_name
+
+
+@torch.no_grad()
+def evaluate_wikipedia_boost(
+    model: WikipediaBoostModel,
+    data,
+    reverse_edge_index: Tensor,
+    in_weight: Tensor,
+    out_weight: Tensor,
+    structure_features: Tensor,
+    args: argparse.Namespace,
+    priors: Optional[list],
+) -> Tuple[float, float, float, dict, str]:
+    model.eval()
+    logits_by_name = model.forward_heads(
+        x=data.x,
+        garc_edge_index=data.edge_index,
+        expert_edge_index=data.edge_index,
+        in_weight=in_weight,
+        reverse_garc_edge_index=reverse_edge_index,
+        reverse_expert_edge_index=reverse_edge_index,
+        out_weight=out_weight,
+        structure_features=structure_features,
+    )
+    return select_wikipedia_candidate(logits_by_name, data, args, priors)
+
+
+@torch.no_grad()
+def evaluate_wikipedia_shadow(
+    model: WikipediaBoostModel,
+    state: dict,
+    data,
+    reverse_edge_index: Tensor,
+    in_weight: Tensor,
+    out_weight: Tensor,
+    structure_features: Tensor,
+    args: argparse.Namespace,
+    priors: Optional[list],
+) -> Tuple[float, float, float, dict, str]:
+    live_state = _clone_state_dict_from_module(model)
+    try:
+        model.load_state_dict(state)
+        return evaluate_wikipedia_boost(
+            model,
+            data,
+            reverse_edge_index,
+            in_weight,
+            out_weight,
+            structure_features,
+            args,
+            priors,
+        )
+    finally:
+        model.load_state_dict(live_state)
+
+
+def run_filtered_wikipedia_boost(args: argparse.Namespace) -> None:
+    """Train the target-only high-accuracy path while preserving the DAG edge set."""
+    set_seed(args.seed)
+    device = torch.device(args.device)
+    if device.type == 'cpu' and int(args.cpu_threads) > 0:
+        torch.set_num_threads(max(1, int(args.cpu_threads)))
+    dataset, data = load_dataset(
+        args.data, device=device, split_idx=args.split
+    )
+    graph_stats = prepare_graph_structure(data, args)
+    data.edge_index = data.edge_index.long().to(device)
+    source_name = getattr(dataset, 'source_filename', 'unknown')
+    stat_text = ' '.join(f'{key}={value}' for key, value in graph_stats.items())
+    print(f'[wikipedia-graph] source={source_name} split={args.split} {stat_text}')
+    if args.wikipedia_graph_mode == 'dag':
+        directed_topological_order(data.edge_index, data.num_nodes)
+
+    raw_x = sanitize_features(data.x).to(device)
+    data.y = data.y.long().to(device)
+    data.train_mask = data.train_mask.bool().to(device)
+    data.val_mask = data.val_mask.bool().to(device)
+    data.test_mask = data.test_mask.bool().to(device)
+    if data.train_mask.sum().item() == 0:
+        raise ValueError('train_mask is empty after split selection')
+
+    data.homo_raw_x = raw_x.detach().clone()
+    data.x, feature_stats = prepare_wikipedia_feature_view(raw_x, args)
+    data.x = data.x.to(device)
+    reverse_edge_index = data.edge_index.flip(0).contiguous()
+    in_weight = row_norm_weights(
+        data.edge_index, num_nodes=data.num_nodes, dtype=data.x.dtype
+    )
+    out_weight = row_norm_weights(
+        reverse_edge_index, num_nodes=data.num_nodes, dtype=data.x.dtype
+    )
+    structure_features = build_wikipedia_structure_features(
+        data.edge_index, num_nodes=data.num_nodes, dtype=data.x.dtype
+    ).to(device)
+    priors = prepare_wikipedia_priors(
+        args=args,
+        data=data,
+        raw_x=raw_x,
+        num_classes=dataset.num_classes,
+        in_weight=in_weight,
+        reverse_edge_index=reverse_edge_index,
+        out_weight=out_weight,
+    )
+
+    model = WikipediaBoostModel(
+        in_dim=data.x.size(1),
+        hidden_dim=args.hidden,
+        wiki_hidden=args.wikipedia_hidden,
+        num_classes=dataset.num_classes,
+        num_nodes=data.num_nodes,
+        struct_dim=structure_features.size(1),
+        args=args,
+    ).to(device)
+
+    garc_params = list(model.garc_in.parameters()) + list(model.garc_out.parameters())
+    expert_params = list(model.expert.parameters())
+    optimizer = torch.optim.AdamW([
+        {'params': garc_params, 'lr': args.lr, 'weight_decay': args.weight_decay},
+        {
+            'params': expert_params,
+            'lr': args.wikipedia_lr,
+            'weight_decay': args.wikipedia_weight_decay,
+        },
+    ])
+    scheduler = None
+    if not args.no_cosine:
+        scheduler = torch.optim.lr_scheduler.CosineAnnealingLR(
+            optimizer,
+            T_max=max(1, args.epochs),
+            eta_min=min(args.lr, args.wikipedia_lr) * 0.08,
+        )
+
+    print(
+        '[wikipedia-boost] '
+        f'data_id={args.data} split={args.split} features={feature_stats} '
+        f'heads=garc_in,garc_out,wiki_dir,wiki_mlp hidden={args.hidden}/{args.wikipedia_hidden} '
+        f'adj_rank={args.wikipedia_adj_rank} priors={len(priors)} '
+        f'lr={args.lr:g}/{args.wikipedia_lr:g} dropout={args.dropout:g}/{args.wikipedia_dropout:g} '
+        f'ema={args.wikipedia_ema}:{args.wikipedia_ema_decay:g}@{args.wikipedia_ema_start}'
+    )
+
+    best_val = -1.0
+    best_train = -1.0
+    best_test = 0.0
+    best_epoch = 0
+    best_choice = 'garc_in'
+    best_variant = 'live'
+    best_state = None
+    bad_count = 0
+
+    use_ema = args.wikipedia_ema != 'off'
+    ema_state = None
+    ema_updates = 0
+
+    iterator = range(1, args.epochs + 1)
+    if tqdm is not None:
+        iterator = tqdm(iterator, desc='train-wikipedia-dag', dynamic_ncols=True)
+
+    for epoch in iterator:
+        model.train()
+        optimizer.zero_grad(set_to_none=True)
+
+        garc_edge_index = dropedge(data.edge_index, args.dropedge, training=True)
+        reverse_garc_edge_index = garc_edge_index.flip(0).contiguous()
+        logits_by_name = model.forward_heads(
+            x=data.x,
+            garc_edge_index=garc_edge_index,
+            expert_edge_index=data.edge_index,
+            in_weight=in_weight,
+            reverse_garc_edge_index=reverse_garc_edge_index,
+            reverse_expert_edge_index=reverse_edge_index,
+            out_weight=out_weight,
+            structure_features=structure_features,
+        )
+        for name, logits in logits_by_name.items():
+            assert_finite(f'{name} logits', logits)
+
+        head_losses = [
+            cross_entropy_with_label_smoothing(
+                logits[data.train_mask],
+                data.y[data.train_mask],
+                smoothing=args.label_smooth,
+            )
+            for logits in logits_by_name.values()
+        ]
+        supervised_loss = torch.stack(head_losses).mean()
+        ensemble_logits = torch.stack(list(logits_by_name.values()), dim=0).mean(dim=0)
+        ensemble_loss = cross_entropy_with_label_smoothing(
+            ensemble_logits[data.train_mask],
+            data.y[data.train_mask],
+            smoothing=args.label_smooth,
+        )
+        l_imp, l_ac = model.regularization_terms(
+            edge_index=data.edge_index,
+            reverse_edge_index=reverse_edge_index,
+            eta_range=args.eta_range,
+            tau_cap=args.tau_cap,
+            tau_kappa=args.tau_kappa,
+        )
+        loss = (
+            supervised_loss
+            + args.wikipedia_ens_loss_weight * ensemble_loss
+            + args.lambda_imp * l_imp
+            + args.lambda_ac * l_ac
+        )
+        if not torch.isfinite(loss):
+            raise FloatingPointError(
+                f'non-finite Wikipedia boost loss at epoch={epoch}: '
+                f'supervised={supervised_loss.item()} ensemble={ensemble_loss.item()} '
+                f'imp={l_imp.item()} ac={l_ac.item()}'
+            )
+        loss.backward()
+        all_params = [param for group in optimizer.param_groups for param in group['params']]
+        if args.grad_clip > 0:
+            grad_norm = torch.nn.utils.clip_grad_norm_(
+                all_params, max_norm=args.grad_clip, error_if_nonfinite=True
+            )
+        else:
+            grad_norm = loss.new_tensor(0.0)
+        optimizer.step()
+        _finite_check_parameters(model, 'wikipedia_boost')
+        if scheduler is not None:
+            scheduler.step()
+
+        if use_ema and epoch >= args.wikipedia_ema_start:
+            if ema_state is None:
+                ema_state = _clone_state_dict_from_module(model)
+                ema_updates = 1
+            else:
+                _update_ema_state(ema_state, model, args.wikipedia_ema_decay)
+                ema_updates += 1
+
+        do_eval = (epoch % args.eval_every == 0) or (epoch == args.epochs)
+        if not do_eval:
+            continue
+
+        live_train, live_val, live_test, live_diag, live_choice = evaluate_wikipedia_boost(
+            model,
+            data,
+            reverse_edge_index,
+            in_weight,
+            out_weight,
+            structure_features,
+            args,
+            priors,
+        )
+        train_acc, val_acc, test_acc = live_train, live_val, live_test
+        choice = f'live:{live_choice}'
+        variant = 'live'
+        eval_diag = dict(live_diag)
+        eval_diag['live_val'] = live_val
+        eval_diag['live_test'] = live_test
+
+        if ema_state is not None:
+            ema_train, ema_val, ema_test, ema_diag, ema_choice = evaluate_wikipedia_shadow(
+                model,
+                ema_state,
+                data,
+                reverse_edge_index,
+                in_weight,
+                out_weight,
+                structure_features,
+                args,
+                priors,
+            )
+            eval_diag['ema_val'] = ema_val
+            eval_diag['ema_test'] = ema_test
+            if (ema_val, ema_train) > (val_acc, train_acc):
+                train_acc, val_acc, test_acc = ema_train, ema_val, ema_test
+                choice = f'ema:{ema_choice}'
+                variant = 'ema'
+
+        if (val_acc, train_acc) > (best_val, best_train):
+            best_val = val_acc
+            best_train = train_acc
+            best_test = test_acc
+            best_epoch = epoch
+            best_choice = choice
+            best_variant = variant
+            best_state = _clone_state_dict(
+                ema_state if variant == 'ema' else model.state_dict()
+            )
+            bad_count = 0
+        else:
+            bad_count += args.eval_every
+
+        if tqdm is not None and hasattr(iterator, 'set_postfix'):
+            iterator.set_postfix(
+                loss=f'{loss.item():.3f}',
+                val=f'{val_acc:.4f}',
+                best=f'{best_val:.4f}',
+            )
+        else:
+            diag_text = ' '.join(
+                f'{key}={value:.4f}' for key, value in eval_diag.items()
+            )
+            print(
+                f'[{epoch:04d}] loss={loss.item():.4f} sup={supervised_loss.item():.4f} '
+                f'ens={ensemble_loss.item():.4f} grad={float(grad_norm):.3f} '
+                f'train={train_acc:.4f} val={val_acc:.4f} test={test_acc:.4f} '
+                f'best_val={best_val:.4f} test@best={best_test:.4f} '
+                f'choice={choice} best_choice={best_choice} ema_updates={ema_updates} {diag_text}'
+            )
+
+        if bad_count >= args.patience:
+            print(f'Early stopping at epoch {epoch}; best epoch={best_epoch}')
+            break
+
+    if best_state is None:
+        best_state = _clone_state_dict_from_module(model)
+    model.load_state_dict(best_state)
+    train_acc, val_acc, test_acc, eval_diag, final_choice = evaluate_wikipedia_boost(
+        model,
+        data,
+        reverse_edge_index,
+        in_weight,
+        out_weight,
+        structure_features,
+        args,
+        priors,
+    )
+
+    print('=' * 80)
+    print(
+        f'Dataset: {dataset.__class__.__name__} | split={args.split} '
+        f'num_nodes={data.num_nodes} | num_edges={data.edge_index.size(1)}'
+    )
+    print(
+        f'Selected Final [{best_variant} @ {best_epoch}] '
+        f'Train={train_acc:.4f}, Val={val_acc:.4f}, Test={test_acc:.4f}, '
+        f'Choice={final_choice}, TrainingChoice={best_choice}'
+    )
+    print(
+        'Head diagnostics: ' + ' '.join(
+            f'{key}={value:.4f}' for key, value in eval_diag.items()
+        )
+    )
+
+    if args.save_path:
+        torch.save({
+            'model_state_dict': model.state_dict(),
+            'args': vars(args),
+            'graph_preprocessing': graph_stats,
+            'feature_preprocessing': feature_stats,
+            'split': int(args.split),
+            'best_epoch': int(best_epoch),
+            'best_val': float(best_val),
+            'test_at_best_val': float(best_test),
+            'best_choice': str(best_choice),
+            'best_variant': str(best_variant),
+            'selected_val': float(val_acc),
+            'selected_test': float(test_acc),
+            'selected_choice': str(final_choice),
+            'ema_state_dict': ema_state if ema_state is not None else None,
+        }, args.save_path)
+        print(f'Saved selected checkpoint to {args.save_path}')
+
+
 def main() -> None:
     args = parse_args()
     apply_homophily_profile(args)
+    apply_wikipedia_profile(args)
+    set_seed(args.seed)
+
+    if int(args.data) in (3, 4) and args.wikipedia_boost != 'off':
+        run_filtered_wikipedia_boost(args)
+        return
 
     device = torch.device(args.device)
-    dataset, data = load_dataset(args.data, device=device)
+    dataset, data = load_dataset(args.data, device=device, split_idx=args.split)
 
     graph_stats = prepare_graph_structure(data, args)
     data.edge_index = data.edge_index.to(device)
