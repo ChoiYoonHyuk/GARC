@@ -15,6 +15,7 @@ import argparse
 import copy
 import math
 import random
+from pathlib import Path
 from typing import Optional, Tuple
 from sklearn.metrics import roc_auc_score
 
@@ -24,7 +25,8 @@ import torch.nn as nn
 import torch.nn.functional as F
 from torch import Tensor
 
-from torch_geometric.datasets import HeterophilousGraphDataset, WikipediaNetwork, Actor, WebKB
+from torch_geometric.data import Data, download_url
+from torch_geometric.datasets import HeterophilousGraphDataset, Actor, WebKB
 from torch_geometric.utils import add_remaining_self_loops, to_undirected
 
 try:
@@ -110,6 +112,59 @@ def dropedge(edge_index: Tensor, p: float, training: bool) -> Tensor:
 # Dataset loading
 # -----------------------------------------------------------------------------
 
+class FilteredWikipediaDataset:
+    def __init__(self, root: str, name: str):
+        name = name.lower()
+        if name not in ('chameleon', 'squirrel'):
+            raise ValueError(f'unsupported dataset: {name}')
+
+        root_path = Path(root)
+        root_path.mkdir(parents=True, exist_ok=True)
+        filename = f'{name}_filtered.npz'
+        path = root_path / filename
+
+        if not path.exists():
+            url = (
+                'https://raw.githubusercontent.com/'
+                'yandex-research/heterophilous-graphs/main/data/'
+                f'{filename}'
+            )
+            path = Path(download_url(url, str(root_path)))
+
+        with np.load(path, allow_pickle=False) as arrays:
+            x = torch.from_numpy(arrays['node_features']).float()
+            y = torch.from_numpy(arrays['node_labels']).long().view(-1)
+            edge_index = torch.from_numpy(arrays['edges']).long().t().contiguous()
+            train_mask = torch.from_numpy(arrays['train_masks']).bool()
+            val_mask = torch.from_numpy(arrays['val_masks']).bool()
+            test_mask = torch.from_numpy(arrays['test_masks']).bool()
+
+        if train_mask.dim() == 2 and train_mask.size(0) != x.size(0):
+            train_mask = train_mask.t().contiguous()
+            val_mask = val_mask.t().contiguous()
+            test_mask = test_mask.t().contiguous()
+
+        self.data = Data(
+            x=x,
+            y=y,
+            edge_index=edge_index,
+            train_mask=train_mask,
+            val_mask=val_mask,
+            test_mask=test_mask,
+            num_nodes=x.size(0),
+        )
+        self.num_node_features = x.size(1)
+        self.num_classes = int(y.max().item()) + 1
+
+    def __len__(self):
+        return 1
+
+    def __getitem__(self, index):
+        if index not in (0, -1):
+            raise IndexError(index)
+        return self.data
+
+
 def load_dataset(data_id: int, device: Optional[torch.device] = None):
     if data_id == 0:
         dataset = HeterophilousGraphDataset(root='/tmp/RomanEmpire', name='Roman-empire')
@@ -118,9 +173,9 @@ def load_dataset(data_id: int, device: Optional[torch.device] = None):
     elif data_id == 2:
         dataset = HeterophilousGraphDataset(root='/tmp/AmazonRatings', name='Amazon-ratings')
     elif data_id == 3:
-        dataset = WikipediaNetwork(root='/tmp/Chameleon', name='chameleon')
+        dataset = FilteredWikipediaDataset(root='/tmp/ChameleonFiltered', name='chameleon')
     elif data_id == 4:
-        dataset = WikipediaNetwork(root='/tmp/Squirrel', name='squirrel')
+        dataset = FilteredWikipediaDataset(root='/tmp/SquirrelFiltered', name='squirrel')
     elif data_id == 5:
         dataset = Actor(root='/tmp/Actor')
     elif data_id == 6:
