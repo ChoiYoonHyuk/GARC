@@ -2,7 +2,14 @@
 Run examples
 ------------
     python main.py 0                  # RomanEmpire
-    python main.py 3 --epochs 500     # Chameleon
+    python main.py 3 --epochs 500     # Chameleon: filtered directed DAG (default)
+    python main.py 4 --epochs 500     # Squirrel: filtered directed DAG (default)
+
+For data ids 3 and 4, the code downloads the official Yandex
+*_filtered_directed.npz file and, by default, removes directed cycles to build a
+custom acyclic (DAG) variant.  This is stricter than the official "filtered"
+benchmark, whose filtering removes duplicate-node leakage but does not require a
+DAG.  Use --wikipedia_graph_mode directed or undirected for ablations.
 
 Dataset ids are as follows:
 0=RomanEmpire, 1=Minesweeper, 2=AmazonRatings, 3=Chameleon, 4=Squirrel,
@@ -13,8 +20,10 @@ Requires: torch, torch_geometric, tqdm(optional)
 
 import argparse
 import copy
+import heapq
 import math
 import random
+from pathlib import Path
 from typing import Optional, Tuple
 from sklearn.metrics import roc_auc_score
 
@@ -24,7 +33,8 @@ import torch.nn as nn
 import torch.nn.functional as F
 from torch import Tensor
 
-from torch_geometric.datasets import HeterophilousGraphDataset, WikipediaNetwork, Actor, WebKB
+from torch_geometric.data import Data, download_url
+from torch_geometric.datasets import HeterophilousGraphDataset, Actor, WebKB
 from torch_geometric.utils import add_remaining_self_loops, to_undirected
 
 try:
@@ -106,9 +116,289 @@ def dropedge(edge_index: Tensor, p: float, training: bool) -> Tensor:
     keep = (torch.rand(edge_index.size(1), device=edge_index.device) > p) | self_loop
     return edge_index[:, keep]
 
+
+def canonicalize_directed_edges(
+    edge_index: Tensor,
+    num_nodes: int,
+    remove_self_loops: bool = True,
+) -> Tuple[Tensor, dict]:
+    """Validate, deterministically sort, and deduplicate a directed edge list.
+
+    The operation is label-agnostic and therefore cannot introduce label leakage.
+    For DAG construction, self-loops are removed because every self-loop is a
+    directed cycle of length one.
+    """
+    if edge_index.dim() != 2 or edge_index.size(0) != 2:
+        raise ValueError(f"edge_index must have shape [2, E], got {tuple(edge_index.shape)}")
+    num_nodes = int(num_nodes)
+    if num_nodes < 0:
+        raise ValueError("num_nodes must be non-negative")
+
+    original_device = edge_index.device
+    pairs = edge_index.detach().to(device='cpu', dtype=torch.long).t().tolist()
+    unique_pairs = set()
+    self_loops_removed = 0
+    duplicate_edges_removed = 0
+
+    for src, dst in pairs:
+        src = int(src)
+        dst = int(dst)
+        if not (0 <= src < num_nodes and 0 <= dst < num_nodes):
+            raise ValueError(
+                f"edge ({src}, {dst}) is outside the valid node range [0, {num_nodes})"
+            )
+        if remove_self_loops and src == dst:
+            self_loops_removed += 1
+            continue
+        pair = (src, dst)
+        if pair in unique_pairs:
+            duplicate_edges_removed += 1
+            continue
+        unique_pairs.add(pair)
+
+    sorted_pairs = sorted(unique_pairs)
+    if sorted_pairs:
+        clean = torch.tensor(sorted_pairs, dtype=torch.long).t().contiguous()
+    else:
+        clean = torch.empty((2, 0), dtype=torch.long)
+    clean = clean.to(original_device)
+
+    stats = {
+        'input_edges': int(edge_index.size(1)),
+        'self_loops_removed': int(self_loops_removed),
+        'duplicate_edges_removed': int(duplicate_edges_removed),
+        'canonical_edges': int(clean.size(1)),
+    }
+    return clean, stats
+
+
+def directed_topological_order(edge_index: Tensor, num_nodes: int) -> list:
+    """Return a deterministic Kahn topological order or raise on a cycle."""
+    num_nodes = int(num_nodes)
+    pairs = edge_index.detach().to(device='cpu', dtype=torch.long).t().tolist()
+    adjacency = [[] for _ in range(num_nodes)]
+    indegree = [0] * num_nodes
+
+    for src, dst in pairs:
+        src = int(src)
+        dst = int(dst)
+        if src == dst:
+            raise ValueError(f"self-loop ({src}, {dst}) violates DAG invariants")
+        adjacency[src].append(dst)
+        indegree[dst] += 1
+
+    for neighbors in adjacency:
+        neighbors.sort()
+
+    ready = [node for node, degree in enumerate(indegree) if degree == 0]
+    heapq.heapify(ready)
+    order = []
+    while ready:
+        node = heapq.heappop(ready)
+        order.append(node)
+        for neighbor in adjacency[node]:
+            indegree[neighbor] -= 1
+            if indegree[neighbor] == 0:
+                heapq.heappush(ready, neighbor)
+
+    if len(order) != num_nodes:
+        cyclic_nodes = sum(degree > 0 for degree in indegree)
+        raise ValueError(
+            f"graph is not acyclic: topological sort visited {len(order)}/{num_nodes} nodes; "
+            f"at least {cyclic_nodes} nodes remain in directed cycles"
+        )
+    return order
+
+
+def remove_directed_cycles_dfs(edge_index: Tensor, num_nodes: int) -> Tuple[Tensor, dict]:
+    """Build a deterministic DAG by deleting DFS back-edges.
+
+    Finding a minimum feedback arc set is NP-hard.  This routine instead uses a
+    deterministic DFS forest and removes every edge to an active (gray) ancestor.
+    Every directed cycle contains a DFS back-edge, so the retained graph is
+    guaranteed to be acyclic.  No node features, labels, or split masks are read.
+    """
+    clean, stats = canonicalize_directed_edges(
+        edge_index=edge_index,
+        num_nodes=num_nodes,
+        remove_self_loops=True,
+    )
+    original_device = clean.device
+    pairs = clean.detach().to(device='cpu', dtype=torch.long).t().tolist()
+    adjacency = [[] for _ in range(int(num_nodes))]
+    for edge_id, (src, dst) in enumerate(pairs):
+        adjacency[int(src)].append((int(dst), edge_id))
+    for neighbors in adjacency:
+        neighbors.sort(key=lambda item: (item[0], item[1]))
+
+    # 0=unvisited, 1=active in current DFS stack, 2=finished.
+    color = bytearray(int(num_nodes))
+    keep = [True] * len(pairs)
+    removed_back_edges = []
+
+    for root in range(int(num_nodes)):
+        if color[root] != 0:
+            continue
+        color[root] = 1
+        stack = [(root, 0)]
+        while stack:
+            node, next_pos = stack[-1]
+            neighbors = adjacency[node]
+            if next_pos >= len(neighbors):
+                color[node] = 2
+                stack.pop()
+                continue
+
+            neighbor, edge_id = neighbors[next_pos]
+            stack[-1] = (node, next_pos + 1)
+            neighbor_state = color[neighbor]
+            if neighbor_state == 0:
+                color[neighbor] = 1
+                stack.append((neighbor, 0))
+            elif neighbor_state == 1:
+                keep[edge_id] = False
+                removed_back_edges.append((node, neighbor))
+
+    retained_pairs = [pair for edge_id, pair in enumerate(pairs) if keep[edge_id]]
+    if retained_pairs:
+        dag_edge_index = torch.tensor(retained_pairs, dtype=torch.long).t().contiguous()
+    else:
+        dag_edge_index = torch.empty((2, 0), dtype=torch.long)
+    dag_edge_index = dag_edge_index.to(original_device)
+
+    # Independent verification: this raises immediately if preprocessing failed.
+    topological_order = directed_topological_order(dag_edge_index, num_nodes)
+    stats.update({
+        'cycle_edges_removed': int(len(removed_back_edges)),
+        'output_edges': int(dag_edge_index.size(1)),
+        'topological_nodes': int(len(topological_order)),
+    })
+    return dag_edge_index, stats
+
+
+def prepare_graph_structure(data, args: argparse.Namespace) -> dict:
+    """Apply graph-structure policy and return preprocessing diagnostics.
+
+    Chameleon/Squirrel use the official duplicate-filtered *directed* files.
+    Their default mode is a custom DAG variant.  Other datasets retain the
+    original command-line behavior.
+    """
+    is_filtered_wikipedia = int(args.data) in (3, 4)
+    if not is_filtered_wikipedia:
+        if not args.no_undirected:
+            data.edge_index = to_undirected(data.edge_index, num_nodes=data.num_nodes)
+        if not args.no_self_loops:
+            data.edge_index, _ = add_remaining_self_loops(
+                data.edge_index, num_nodes=data.num_nodes
+            )
+        return {
+            'mode': 'legacy',
+            'output_edges': int(data.edge_index.size(1)),
+        }
+
+    mode = str(args.wikipedia_graph_mode).lower()
+    if mode == 'dag':
+        data.edge_index, stats = remove_directed_cycles_dfs(
+            data.edge_index,
+            num_nodes=data.num_nodes,
+        )
+        stats['mode'] = 'dag'
+        return stats
+
+    if mode == 'directed':
+        data.edge_index, stats = canonicalize_directed_edges(
+            data.edge_index,
+            num_nodes=data.num_nodes,
+            remove_self_loops=False,
+        )
+        stats.update({
+            'mode': 'directed',
+            'output_edges': int(data.edge_index.size(1)),
+        })
+        return stats
+
+    if mode == 'undirected':
+        data.edge_index = to_undirected(data.edge_index, num_nodes=data.num_nodes)
+        if not args.no_self_loops:
+            data.edge_index, _ = add_remaining_self_loops(
+                data.edge_index, num_nodes=data.num_nodes
+            )
+        return {
+            'mode': 'undirected',
+            'output_edges': int(data.edge_index.size(1)),
+        }
+
+    raise ValueError(f"unknown wikipedia_graph_mode: {mode!r}")
+
 # -----------------------------------------------------------------------------
 # Dataset loading
 # -----------------------------------------------------------------------------
+
+class FilteredWikipediaDataset:
+    def __init__(self, root: str, name: str):
+        name = name.lower()
+        if name not in ('chameleon', 'squirrel'):
+            raise ValueError(f'unsupported dataset: {name}')
+
+        root_path = Path(root)
+        root_path.mkdir(parents=True, exist_ok=True)
+        # Use the official directed duplicate-filtered variant.  The optional
+        # DAG conversion is performed later, after the split has been selected.
+        filename = f'{name}_filtered_directed.npz'
+        path = root_path / filename
+
+        if not path.exists():
+            url = (
+                'https://raw.githubusercontent.com/'
+                'yandex-research/heterophilous-graphs/main/data/'
+                f'{filename}'
+            )
+            path = Path(download_url(url, str(root_path)))
+
+        with np.load(path, allow_pickle=False) as arrays:
+            x = torch.from_numpy(arrays['node_features']).float()
+            y = torch.from_numpy(arrays['node_labels']).long().view(-1)
+            edge_index = torch.from_numpy(arrays['edges']).long().t().contiguous()
+            train_mask = torch.from_numpy(arrays['train_masks']).bool()
+            val_mask = torch.from_numpy(arrays['val_masks']).bool()
+            test_mask = torch.from_numpy(arrays['test_masks']).bool()
+
+        if train_mask.dim() == 2 and train_mask.size(0) != x.size(0):
+            train_mask = train_mask.t().contiguous()
+            val_mask = val_mask.t().contiguous()
+            test_mask = test_mask.t().contiguous()
+
+        expected_nodes = {'chameleon': 890, 'squirrel': 2223}
+        if x.size(0) != expected_nodes[name]:
+            raise ValueError(
+                f"{filename} has {x.size(0)} nodes; expected "
+                f"{expected_nodes[name]} for the official duplicate-filtered dataset"
+            )
+
+        self.data = Data(
+            x=x,
+            y=y,
+            edge_index=edge_index,
+            train_mask=train_mask,
+            val_mask=val_mask,
+            test_mask=test_mask,
+            num_nodes=x.size(0),
+        )
+        self.name = name
+        self.source_filename = filename
+        self.is_duplicate_filtered = True
+        self.is_directed_source = True
+        self.num_node_features = x.size(1)
+        self.num_classes = int(y.max().item()) + 1
+
+    def __len__(self):
+        return 1
+
+    def __getitem__(self, index):
+        if index not in (0, -1):
+            raise IndexError(index)
+        return self.data
+
 
 def load_dataset(data_id: int, device: Optional[torch.device] = None):
     if data_id == 0:
@@ -118,9 +408,9 @@ def load_dataset(data_id: int, device: Optional[torch.device] = None):
     elif data_id == 2:
         dataset = HeterophilousGraphDataset(root='/tmp/AmazonRatings', name='Amazon-ratings')
     elif data_id == 3:
-        dataset = WikipediaNetwork(root='/tmp/Chameleon', name='chameleon')
+        dataset = FilteredWikipediaDataset(root='/tmp/ChameleonFilteredDirected', name='chameleon')
     elif data_id == 4:
-        dataset = WikipediaNetwork(root='/tmp/Squirrel', name='squirrel')
+        dataset = FilteredWikipediaDataset(root='/tmp/SquirrelFilteredDirected', name='squirrel')
     elif data_id == 5:
         dataset = Actor(root='/tmp/Actor')
     elif data_id == 6:
@@ -2015,8 +2305,18 @@ def parse_args() -> argparse.Namespace:
     parser.add_argument('--fixed_quarter', action='store_true', help='ablation: force delta=pi/2')
     parser.add_argument('--no_contrast', action='store_true', help='ablation: remove contrast branch')
     parser.add_argument('--no_participation', action='store_true', help='ablation: set q=1')
-    parser.add_argument('--no_self_loops', action='store_true', help='do not add remaining self loops')
-    parser.add_argument('--no_undirected', action='store_true', help='do not convert edge_index to undirected')
+    parser.add_argument('--no_self_loops', action='store_true', help='do not add remaining self loops (non-Wikipedia or Wikipedia undirected mode)')
+    parser.add_argument('--no_undirected', action='store_true', help='do not convert edge_index to undirected (non-Wikipedia datasets)')
+    parser.add_argument(
+        '--wikipedia_graph_mode',
+        type=str,
+        default='dag',
+        choices=['dag', 'directed', 'undirected'],
+        help=(
+            'graph structure for Chameleon/Squirrel: dag removes self-loops and DFS back-edges; '
+            'directed keeps the official filtered directed graph; undirected symmetrizes it'
+        ),
+    )
     parser.add_argument('--save_path', type=str, default='', help='optional path to save best model state_dict')
 
     parser.add_argument('--homo_aux', type=str, default='auto', choices=['auto', 'off'], help='enable Planetoid-only auxiliary heads')
@@ -3398,11 +3698,15 @@ def main() -> None:
     device = torch.device(args.device)
     dataset, data = load_dataset(args.data, device=device)
 
-    if not args.no_undirected:
-        data.edge_index = to_undirected(data.edge_index, num_nodes=data.num_nodes)
-    if not args.no_self_loops:
-        data.edge_index, _ = add_remaining_self_loops(data.edge_index, num_nodes=data.num_nodes)
+    graph_stats = prepare_graph_structure(data, args)
     data.edge_index = data.edge_index.to(device)
+    if args.data in (3, 4):
+        source_name = getattr(dataset, 'source_filename', 'unknown')
+        stat_text = ' '.join(f"{key}={value}" for key, value in graph_stats.items())
+        print(f"[wikipedia-graph] source={source_name} {stat_text}")
+        if args.wikipedia_graph_mode == 'dag':
+            # Verify again after the final device transfer.
+            directed_topological_order(data.edge_index, data.num_nodes)
     data.x = sanitize_features(data.x).to(device)
     data.y = data.y.long().to(device)
     data.train_mask = data.train_mask.bool().to(device)
@@ -3956,6 +4260,7 @@ def main() -> None:
             'model_state_dict': model.state_dict(),
             'homo_model_state_dict': homo_models.state_dict() if use_homo else None,
             'args': vars(args),
+            'graph_preprocessing': graph_stats,
             'best_epoch': best_epoch,
             'best_val': best_val,
             'test_at_best_val': best_test_at_best_val,
