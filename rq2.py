@@ -11,6 +11,7 @@ RQ2 methods
 - FreeMLP
 - EnergyMLP
 - RatioMLP
+- ConstrainedEvenMLP
 - GARC
 
 Expected companion file
@@ -74,7 +75,13 @@ DATASET_ID_TO_NAME = {
 }
 DATASET_NAMES = [DATASET_ID_TO_NAME[data_id] for data_id in DATASETS]
 
-RQ2_VARIANTS = ["FreeMLP", "EnergyMLP", "RatioMLP", "GARC"]
+RQ2_VARIANTS = [
+    "FreeMLP",
+    "EnergyMLP",
+    "RatioMLP",
+    "ConstrainedEvenMLP",
+    "GARC",
+]
 EPOCHS = 200
 FIXED_SEED = 0  # Internal reproducibility only; no seed sweep or seed column.
 
@@ -120,7 +127,7 @@ class CoreConfig:
 @dataclass(frozen=True)
 class VariantSpec:
     name: str
-    coefficient_variant: str = "garc"  # garc, free, energy, ratio
+    coefficient_variant: str = "garc"  # garc, free, energy, ratio, constrained_even
 
 
 VARIANT_SPECS: dict[str, VariantSpec] = {
@@ -128,6 +135,9 @@ VARIANT_SPECS: dict[str, VariantSpec] = {
     "FreeMLP": VariantSpec("FreeMLP", coefficient_variant="free"),
     "EnergyMLP": VariantSpec("EnergyMLP", coefficient_variant="energy"),
     "RatioMLP": VariantSpec("RatioMLP", coefficient_variant="ratio"),
+    "ConstrainedEvenMLP": VariantSpec(
+        "ConstrainedEvenMLP", coefficient_variant="constrained_even"
+    ),
 }
 
 
@@ -447,6 +457,96 @@ class PortEdgeMLP(nn.Module):
         )
 
 
+class ConstrainedEvenHead(nn.Module):
+    """Matched-budget gate plus an even log-ratio coefficient MLP.
+
+    The participation gate uses the same symmetric endpoint features as GARC.
+    The source and contrast coefficients use only
+    ``d = |log(z_i / z_j)|`` and therefore remain unchanged under endpoint
+    reversal and common impedance rescaling.  A zero-at-match envelope enforces
+    ``omega(0) = 1`` and ``alpha(0) = 0`` exactly, while keeping
+    ``omega in [0, 1]`` and ``alpha in [0, sqrt(2)]``.
+    """
+
+    def __init__(self, dim: int, ports: int, hidden: int):
+        super().__init__()
+        if hidden <= 0:
+            raise ValueError("hidden must be positive")
+
+        self.dim = int(dim)
+        self.ports = int(ports)
+        self.hidden = int(hidden)
+
+        # Participation: identical feature family to the GARC gate.
+        self.u_q = nn.Parameter(torch.empty(ports, dim))
+        self.v_q = nn.Parameter(torch.empty(ports, dim))
+        self.a_q = nn.Parameter(torch.zeros(ports))
+        self.b_q = nn.Parameter(torch.zeros(ports))
+
+        # Coefficients: scalar d-only MLP with two outputs per port.  Omitting
+        # an output bias and learning one envelope scale per port makes the
+        # default hidden width exactly parameter-matched to GARC's detuning
+        # head when detune_hidden is divisible by four (8 -> 6).
+        self.w1 = nn.Parameter(torch.empty(ports, hidden))
+        self.b1 = nn.Parameter(torch.zeros(ports, hidden))
+        self.w2 = nn.Parameter(torch.empty(ports, hidden, 2))
+        self.raw_envelope_scale = nn.Parameter(torch.empty(ports))
+        self.reset_parameters()
+
+    def reset_parameters(self) -> None:
+        nn.init.xavier_uniform_(self.u_q)
+        nn.init.xavier_uniform_(self.v_q)
+        nn.init.xavier_uniform_(self.w1)
+        for p in range(self.ports):
+            nn.init.xavier_uniform_(self.w2[p])
+        nn.init.zeros_(self.a_q)
+        nn.init.zeros_(self.b_q)
+        nn.init.zeros_(self.b1)
+
+        # softplus(inverse_softplus(1)) = 1, so the initial envelope is
+        # 1 - exp(-d).
+        inverse_softplus_one = math.log(math.expm1(1.0))
+        nn.init.constant_(self.raw_envelope_scale, inverse_softplus_one)
+
+    def forward(
+        self,
+        h_src_norm: Tensor,
+        h_dst_norm: Tensor,
+        d: Tensor,
+    ) -> tuple[Tensor, Tensor, Tensor]:
+        abs_diff = torch.abs(h_dst_norm - h_src_norm)
+        product = h_dst_norm * h_src_norm
+        q_logits = (
+            abs_diff @ self.u_q.t()
+            + product @ self.v_q.t()
+            + d * self.a_q.unsqueeze(0)
+            + self.b_q.unsqueeze(0)
+        )
+        q = torch.sigmoid(q_logits)
+
+        hidden = torch.tanh(
+            d.unsqueeze(-1) * self.w1.unsqueeze(0) + self.b1.unsqueeze(0)
+        )
+        raw = torch.einsum("eph,pho->epo", hidden, self.w2)
+
+        scale = F.softplus(self.raw_envelope_scale).unsqueeze(0) + 1e-6
+        envelope = -torch.expm1(-scale * d)
+        envelope = envelope.clamp(0.0, 1.0)
+
+        omega = 1.0 - envelope * torch.sigmoid(raw[..., 0])
+        alpha = math.sqrt(2.0) * envelope * torch.sigmoid(raw[..., 1])
+        return q, omega.clamp(0.0, 1.0), alpha.clamp(0.0, math.sqrt(2.0))
+
+
+def choose_constrained_even_hidden(detune_hidden: int) -> int:
+    """Choose the closest head budget: 4*h_even ~= 3*h_detune."""
+    if detune_hidden <= 0:
+        raise ValueError("detune_hidden must be positive")
+
+    candidates = range(1, max(8, detune_hidden * 2) + 1)
+    return min(candidates, key=lambda hidden: abs(4 * hidden - 3 * detune_hidden))
+
+
 def choose_budget_matched_hidden(
     dim: int, ports: int, detune_hidden: int, feature_mode: str
 ) -> int:
@@ -496,6 +596,9 @@ class ResearchGARCLayer(nn.Module):
         self.out_norm = nn.LayerNorm(dim)
         self.impedance = nn.Linear(dim, ports)
 
+        self.learned_head: Optional[PortEdgeMLP] = None
+        self.constrained_even_head: Optional[ConstrainedEvenHead] = None
+
         if spec.coefficient_variant == "garc":
             self.detune = PortScalarMLP(
                 ports, hidden=config.detune_hidden
@@ -504,7 +607,16 @@ class ResearchGARCLayer(nn.Module):
             self.v_q = nn.Parameter(torch.empty(ports, dim))
             self.a_q = nn.Parameter(torch.zeros(ports))
             self.b_q = nn.Parameter(torch.zeros(ports))
-            self.learned_head: Optional[PortEdgeMLP] = None
+        elif spec.coefficient_variant == "constrained_even":
+            hidden = choose_constrained_even_hidden(config.detune_hidden)
+            self.constrained_even_head = ConstrainedEvenHead(
+                dim=dim, ports=ports, hidden=hidden
+            )
+            self.detune = None
+            self.register_parameter("u_q", None)
+            self.register_parameter("v_q", None)
+            self.register_parameter("a_q", None)
+            self.register_parameter("b_q", None)
         else:
             hidden = choose_budget_matched_hidden(
                 dim=dim,
@@ -628,6 +740,20 @@ class ResearchGARCLayer(nn.Module):
         alpha = alpha.clamp(0.0, math.sqrt(2.0))
         return q, omega, alpha, d
 
+    def _constrained_even_coefficients(
+        self, zeta: Tensor, edge_index: Tensor, h_norm: Tensor
+    ) -> tuple[Tensor, Tensor, Tensor, Tensor]:
+        src, dst = edge_index
+        d = torch.abs(zeta[dst] - zeta[src])
+
+        assert self.constrained_even_head is not None
+        q, omega, alpha = self.constrained_even_head(
+            h_src_norm=h_norm[src],
+            h_dst_norm=h_norm[dst],
+            d=d,
+        )
+        return q, omega, alpha, d
+
     def _learned_coefficients(
         self, zeta: Tensor, edge_index: Tensor, h_norm: Tensor
     ) -> tuple[Tensor, Tensor, Tensor, Tensor]:
@@ -665,6 +791,10 @@ class ResearchGARCLayer(nn.Module):
 
         if self.spec.coefficient_variant == "garc":
             q, omega, alpha, _ = self._structured_coefficients(
+                zeta, edge_index, h_norm
+            )
+        elif self.spec.coefficient_variant == "constrained_even":
+            q, omega, alpha, _ = self._constrained_even_coefficients(
                 zeta, edge_index, h_norm
             )
         else:
@@ -898,7 +1028,7 @@ def train_exactly_200_epochs(
 
         train_acc, val_acc, _ = evaluate_model(model, data)
         # main.py keeps the first checkpoint that reaches a validation score.
-        # Preserve the original RQ2 tie-break for the three learned baselines.
+        # Preserve the original RQ2 tie-break for the learned baselines.
         improved = (
             val_acc > best_val
             if use_main_garc
@@ -964,7 +1094,7 @@ def build_model(
             no_participation=False,
         ).to(device)
 
-    # FreeMLP/EnergyMLP/RatioMLP remain the RQ2 coefficient variants.
+    # The four learned alternatives remain inside the shared RQ2 skeleton.
     return ResearchGARCNet(
         in_dim=int(dataset.num_node_features),
         hidden_dim=config.hidden,
