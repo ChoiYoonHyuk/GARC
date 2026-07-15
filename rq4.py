@@ -1,10 +1,13 @@
 #!/usr/bin/env python3
 """Run the revised RQ4 clean-trained structural-corruption experiment.
 
-The protocol evaluates exactly one user-selected dataset per execution and
-trains one GARC checkpoint on the clean graph for each (split, seed) tuple. The checkpoint is frozen before any graph
-corruption is applied. Every corrupted graph is evaluated with the same model
-parameters under five inference-time gate controls:
+The default execution is an end-to-end fresh run: it generates new random
+seeds, initializes every GARC model from scratch, measures all RQ4 controls,
+aggregates the run-level CSV files, and writes the paper-ready visualization to
+``Figures/rq4.png`` in one command. The validation-selected state is kept only
+in memory during the current training run and is frozen before graph corruption.
+No model parameter file is loaded or saved. Every corrupted graph is evaluated with the same
+freshly trained model parameters under five inference-time gate controls:
 
 * LearnedGate
 * AllOn
@@ -15,7 +18,8 @@ parameters under five inference-time gate controls:
 The primary diagnostics use the sign of the projected ungated bracketed
 message, not edge provenance, to define projected-positive and
 projected-negative edge-port pairs. The script writes raw run-level results,
-aggregate CSV files, and the paper-ready 2x2 RQ4 PNG in one execution.
+aggregate CSV files, and the paper-ready 2x2 RQ4 PNG at ``Figures/rq4.png``
+in one execution.
 """
 
 from __future__ import annotations
@@ -29,6 +33,7 @@ import json
 import math
 import os
 import random
+import secrets
 import sys
 import time
 import traceback
@@ -52,9 +57,9 @@ except Exception:
 
 
 DATASET_ID_TO_NAME = {
-    0: "Cora",
-    1: "Citeseer",
-    2: "Pubmed",
+    0: "Roman-Empire",
+    1: "Minesweeper",
+    2: "Amazon-Ratings",
     3: "Chameleon",
     4: "Squirrel",
     5: "Actor",
@@ -63,11 +68,25 @@ DATASET_ID_TO_NAME = {
     8: "Wisconsin",
 }
 NAME_TO_DATASET_ID = {name.lower(): idx for idx, name in DATASET_ID_TO_NAME.items()}
+NAME_TO_DATASET_ID.update(
+    {
+        "roman-empire": 0,
+        "roman_empire": 0,
+        "roman empire": 0,
+        "roman": 0,
+        "minesweeper": 1,
+        "mine": 1,
+        "amazon-ratings": 2,
+        "amazon_ratings": 2,
+        "amazon ratings": 2,
+        "amazon": 2,
+    }
+)
 
 PAPER_DATASET_ORDER = [
-    "Cora",
-    "Citeseer",
-    "Pubmed",
+    "Roman-Empire",
+    "Minesweeper",
+    "Amazon-Ratings",
     "Actor",
     "Chameleon",
     "Squirrel",
@@ -77,7 +96,7 @@ PAPER_DATASET_ORDER = [
 ]
 RQ4_DATASET_IDS = [5, 3, 7]
 HETERO_DATASET_IDS = [5, 3, 4, 6, 7, 8]
-PLANETOID_DATASET_IDS = [0, 1, 2]
+MODERN_HETEROPHILOUS_DATASET_IDS = [0, 1, 2]
 ALL_DATASET_IDS = [0, 1, 2, 5, 3, 4, 6, 7, 8]
 
 GATE_MODES = [
@@ -94,7 +113,10 @@ CORRUPTION_TYPES = [
     "oracle_negative",
 ]
 
-SCRIPT_VERSION = "rq4-clean-frozen-v7-robust-nonedge-sampling"
+SCRIPT_VERSION = "rq4-clean-frozen-v14-max-corruption-0.9"
+DEFAULT_FIGURE_OUTPUT = Path("Figures") / "rq4.png"
+MAX_CORRUPTION_RATE = 0.9
+DEFAULT_CORRUPTION_RATES = "0,0.1,0.25,0.5,0.9"
 
 FIGURE_GATE_LABELS = {
     "LearnedGate": "Learned",
@@ -113,7 +135,7 @@ FIGURE_CORRUPTION_LABELS = {
 
 @dataclass(frozen=True)
 class CoreConfig:
-    epochs: int = 250
+    epochs: int = 1000
     patience: int = 200
     eval_every: int = 1
     lr: float = 1e-3
@@ -177,6 +199,11 @@ class CorruptionPlan:
 
 
 def set_seed(seed: int) -> None:
+    """Seed every stochastic source used by training and evaluation.
+
+    RQ4 writes rows incrementally, so deterministic re-entry is essential.
+    Incomplete dataset/split/seed groups are recomputed as a whole.
+    """
     random.seed(seed)
     np.random.seed(seed)
     torch.manual_seed(seed)
@@ -184,6 +211,10 @@ def set_seed(seed: int) -> None:
         torch.cuda.manual_seed_all(seed)
     torch.backends.cudnn.deterministic = True
     torch.backends.cudnn.benchmark = False
+    try:
+        torch.use_deterministic_algorithms(True, warn_only=True)
+    except TypeError:  # Older PyTorch releases do not expose warn_only.
+        pass
 
 
 @torch.no_grad()
@@ -284,17 +315,53 @@ def parse_int_list(spec: str) -> list[int]:
     return values
 
 
+def generate_fresh_seeds(count: int) -> list[int]:
+    """Generate distinct process-independent seeds from the operating system."""
+    requested = int(count)
+    if requested <= 0:
+        raise ValueError("the number of fresh seeds must be positive")
+    output: list[int] = []
+    seen: set[int] = set()
+    while len(output) < requested:
+        # Keep seeds in the common signed 32-bit range accepted by NumPy/PyTorch.
+        seed = int(secrets.randbelow(2**31 - 1))
+        if seed in seen:
+            continue
+        seen.add(seed)
+        output.append(seed)
+    return output
+
+
 def resolve_run_pairs(args: argparse.Namespace) -> list[tuple[int, int]]:
-    seeds = parse_int_list(args.seeds) if args.seeds is not None else [int(args.seed)]
+    """Resolve split/seed pairs, using fresh random seeds by default.
+
+    Explicit ``--seed`` or ``--seeds`` values remain available only for an
+    intentionally reproducible rerun. When neither is supplied, ``--runs``
+    fresh seeds are generated independently for every requested split.
+    """
     splits = parse_int_list(args.splits) if args.splits is not None else [int(args.split)]
-    if len(seeds) == len(splits):
-        pairs = list(zip(splits, seeds, strict=True))
-    elif len(seeds) == 1:
-        pairs = [(split, seeds[0]) for split in splits]
+    explicit_seeds: Optional[list[int]] = None
+    if args.seeds is not None:
+        explicit_seeds = parse_int_list(args.seeds)
+    elif args.seed is not None:
+        explicit_seeds = [int(args.seed)]
+
+    if explicit_seeds is None:
+        seeds = generate_fresh_seeds(len(splits) * int(args.runs))
+        pairs = [
+            (int(split), int(seeds[split_index * int(args.runs) + run_index]))
+            for split_index, split in enumerate(splits)
+            for run_index in range(int(args.runs))
+        ]
+    elif len(explicit_seeds) == len(splits):
+        pairs = list(zip(splits, explicit_seeds, strict=True))
+    elif len(explicit_seeds) == 1:
+        pairs = [(split, explicit_seeds[0]) for split in splits]
     elif len(splits) == 1:
-        pairs = [(splits[0], seed) for seed in seeds]
+        pairs = [(splits[0], seed) for seed in explicit_seeds]
     else:
         raise ValueError("seeds and splits must have equal lengths unless one side has length one")
+
     output: list[tuple[int, int]] = []
     for split, seed in pairs:
         pair = (int(split), int(seed))
@@ -311,8 +378,8 @@ def parse_datasets(spec: str) -> list[int]:
         return list(ALL_DATASET_IDS)
     if value in {"hetero", "heterophilic"}:
         return list(HETERO_DATASET_IDS)
-    if value in {"planetoid", "homo", "homophilic"}:
-        return list(PLANETOID_DATASET_IDS)
+    if value in {"modern", "modern-heterophilous", "modern_heterophilous"}:
+        return list(MODERN_HETEROPHILOUS_DATASET_IDS)
 
     output: list[int] = []
     for token in parse_csv_list(value):
@@ -404,19 +471,42 @@ def safe_sem(values: Sequence[float]) -> float:
 
 
 def average_precision_binary(labels: np.ndarray, scores: np.ndarray) -> float:
-    labels = np.asarray(labels, dtype=np.int64)
-    scores = np.asarray(scores, dtype=float)
+    """Compute threshold-based average precision with tie-invariant semantics.
+
+    The gate is symmetric on the two directions of an undirected edge, so exact
+    score ties are structural rather than rare numerical accidents.  Ranking
+    tied examples one-by-one makes AP depend on edge storage order.  Grouping
+    each equal-score block matches the usual precision-recall threshold
+    definition and is invariant to permutations within a tie.
+    """
+    labels = np.asarray(labels, dtype=np.int64).reshape(-1)
+    scores = np.asarray(scores, dtype=float).reshape(-1)
+    if labels.shape != scores.shape:
+        raise ValueError("labels and scores must have the same shape")
     finite = np.isfinite(scores)
     labels = labels[finite]
     scores = scores[finite]
-    positives = int(labels.sum())
-    if labels.size == 0 or positives == 0:
+    if labels.size == 0:
         return float("nan")
+    if np.any((labels != 0) & (labels != 1)):
+        raise ValueError("average precision labels must be binary")
+    positives = int(labels.sum())
+    if positives == 0:
+        return float("nan")
+
     order = np.argsort(-scores, kind="mergesort")
+    sorted_scores = scores[order]
     sorted_labels = labels[order]
-    true_positive = np.cumsum(sorted_labels)
-    precision = true_positive / np.arange(1, sorted_labels.size + 1)
-    return float(precision[sorted_labels == 1].sum() / positives)
+    group_ends = np.flatnonzero(
+        np.r_[sorted_scores[1:] != sorted_scores[:-1], True]
+    )
+    cumulative_positive = np.cumsum(sorted_labels, dtype=np.int64)
+    true_positive_at_threshold = cumulative_positive[group_ends]
+    predicted_positive_at_threshold = group_ends + 1
+    precision = true_positive_at_threshold / predicted_positive_at_threshold
+    previous_true_positive = np.r_[0, true_positive_at_threshold[:-1]]
+    recall_increment = (true_positive_at_threshold - previous_true_positive) / positives
+    return float(np.sum(precision * recall_increment))
 
 
 def make_protocol_seed(seed: int, data_id: int, name: str, extra: int = 0) -> int:
@@ -652,6 +742,23 @@ def _load_wikipedia_dataset(
     return _call_dataset_factory(factory, root=root, name=name), "WikipediaNetwork(fallback)"
 
 
+def _load_modern_heterophilous_dataset(base: ModuleType, name: str) -> tuple[Any, str]:
+    """Load a modern heterophilous benchmark graph by its official PyG name."""
+    factory = getattr(base, "HeterophilousGraphDataset", None)
+    if factory is None:
+        try:
+            from torch_geometric.datasets import HeterophilousGraphDataset as factory
+        except ImportError as error:
+            raise RuntimeError(
+                "HeterophilousGraphDataset is required for dataset ids 0--2. "
+                "Expose it from main.py or install a compatible torch_geometric version."
+            ) from error
+
+    root = f"/tmp/{name}"
+    dataset = _call_dataset_factory(factory, root=root, name=name)
+    return dataset, "HeterophilousGraphDataset"
+
+
 def load_dataset_for_run(
     base: ModuleType,
     data_id: int,
@@ -662,14 +769,11 @@ def load_dataset_for_run(
 ) -> tuple[Any, Any, int, str]:
     loader_name = ""
     if data_id == 0:
-        dataset = base.Planetoid(root="/tmp/Cora", name="Cora")
-        loader_name = "Planetoid"
+        dataset, loader_name = _load_modern_heterophilous_dataset(base, "Roman-empire")
     elif data_id == 1:
-        dataset = base.Planetoid(root="/tmp/Citeseer", name="Citeseer")
-        loader_name = "Planetoid"
+        dataset, loader_name = _load_modern_heterophilous_dataset(base, "Minesweeper")
     elif data_id == 2:
-        dataset = base.Planetoid(root="/tmp/Pubmed", name="Pubmed")
-        loader_name = "Planetoid"
+        dataset, loader_name = _load_modern_heterophilous_dataset(base, "Amazon-ratings")
     elif data_id == 3:
         dataset, loader_name = _load_wikipedia_dataset(
             base=base,
@@ -701,6 +805,10 @@ def load_dataset_for_run(
     data = raw.clone() if hasattr(raw, "clone") else copy.deepcopy(raw)
 
     selected_split = 0
+    if data.train_mask.dim() == 1 and int(split_index) != 0:
+        raise ValueError(
+            f"dataset exposes a single split, so split_index must be 0; received {split_index}"
+        )
     if data.train_mask.dim() == 2:
         split_count = int(data.train_mask.size(1))
         if not 0 <= int(split_index) < split_count:
@@ -774,117 +882,91 @@ def _normalize_eligible_nodes(
 ) -> Optional[np.ndarray]:
     if eligible_nodes is None:
         return None
-    eligible = np.asarray(eligible_nodes, dtype=np.int64).reshape(-1)
-    if eligible.size == 0:
-        raise ValueError("oracle candidate sampling requires at least one eligible test node")
-    if np.any(eligible < 0) or np.any(eligible >= int(num_nodes)):
-        raise ValueError("eligible_nodes contains an out-of-range node index")
-    return np.unique(eligible)
+    values = np.asarray(eligible_nodes, dtype=np.int64).reshape(-1)
+    values = np.unique(values)
+    if values.size == 0:
+        raise ValueError("oracle candidate sampling requires at least one eligible node")
+    if values[0] < 0 or values[-1] >= int(num_nodes):
+        raise ValueError("eligible node index is outside the graph")
+    return values
 
 
-def _candidate_pair_count(num_nodes: int, eligible_nodes: Optional[np.ndarray]) -> int:
-    n = int(num_nodes)
-    if n < 2:
-        return 0
-    total = n * (n - 1) // 2
-    if eligible_nodes is None:
-        return total
-    eligible_count = int(eligible_nodes.size)
-    ineligible_count = n - eligible_count
-    return total - ineligible_count * (ineligible_count - 1) // 2
-
-
-def _nonedge_capacity_from_codes(
-    occupied_codes: np.ndarray,
-    num_nodes: int,
-    eligible_nodes: Optional[np.ndarray],
-) -> int:
-    universe = _candidate_pair_count(num_nodes, eligible_nodes)
-    if eligible_nodes is None:
-        occupied_in_universe = int(occupied_codes.size)
-    else:
-        eligible_mask = np.zeros(int(num_nodes), dtype=bool)
-        eligible_mask[eligible_nodes] = True
-        occupied_u, occupied_v = _decode_codes(occupied_codes, int(num_nodes))
-        occupied_in_universe = int(
-            np.count_nonzero(eligible_mask[occupied_u] | eligible_mask[occupied_v])
-        )
-    return int(universe - occupied_in_universe)
-
-
-def nonedge_capacity(
+def eligible_nonedges_capacity(
     edge_index: Tensor,
     num_nodes: int,
     eligible_nodes: Optional[np.ndarray] = None,
 ) -> int:
-    eligible = _normalize_eligible_nodes(eligible_nodes, num_nodes)
-    occupied_codes = _unique_undirected_codes(edge_index, num_nodes)
-    return _nonedge_capacity_from_codes(occupied_codes, num_nodes, eligible)
+    """Return the exact number of simple nonedges allowed by an endpoint mask.
 
-
-def _enumerate_candidate_pair_codes(
-    num_nodes: int,
-    eligible_nodes: Optional[np.ndarray],
-) -> np.ndarray:
-    """Enumerate each admissible undirected pair exactly once.
-
-    When ``eligible_nodes`` is provided, an admissible pair has at least one
-    eligible endpoint. This path is intentionally used only for modest candidate
-    universes or near-saturated sampling requests.
+    When ``eligible_nodes`` is supplied, an undirected candidate is allowed when
+    at least one endpoint is eligible.  The previous implementation compared the
+    requested oracle pool against the capacity of the *whole* graph, which could
+    request more masked candidates than actually exist and then loop until the
+    sampler failed.
     """
     n = int(num_nodes)
-    if n < 2:
-        return np.empty(0, dtype=np.int64)
+    occupied_codes = _unique_undirected_codes(edge_index, n)
+    total_pairs = n * (n - 1) // 2
+    if eligible_nodes is None:
+        return max(0, int(total_pairs - occupied_codes.size))
 
-    eligible_mask: Optional[np.ndarray] = None
-    eligible_sorted: Optional[np.ndarray] = None
-    if eligible_nodes is not None:
-        eligible_sorted = np.asarray(eligible_nodes, dtype=np.int64)
-        eligible_mask = np.zeros(n, dtype=bool)
-        eligible_mask[eligible_sorted] = True
+    eligible = _normalize_eligible_nodes(eligible_nodes, n)
+    assert eligible is not None
+    k = int(eligible.size)
+    allowed_pairs = k * (n - k) + k * (k - 1) // 2
+    if occupied_codes.size == 0:
+        return int(allowed_pairs)
 
-    pieces: list[np.ndarray] = []
-    n64 = np.int64(n)
-    for u in range(n - 1):
-        if eligible_mask is None or bool(eligible_mask[u]):
-            v = np.arange(u + 1, n, dtype=np.int64)
-        else:
-            assert eligible_sorted is not None
-            start = int(np.searchsorted(eligible_sorted, u + 1, side="left"))
-            v = eligible_sorted[start:]
-        if v.size:
-            pieces.append(np.int64(u) * n64 + v)
-
-    if not pieces:
-        return np.empty(0, dtype=np.int64)
-    return np.concatenate(pieces)
+    u, v = _decode_codes(occupied_codes, n)
+    endpoint_mask = np.zeros(n, dtype=bool)
+    endpoint_mask[eligible] = True
+    occupied_allowed = int(np.count_nonzero(endpoint_mask[u] | endpoint_mask[v]))
+    return max(0, int(allowed_pairs - occupied_allowed))
 
 
-def _sample_nonedges_by_enumeration(
-    occupied_codes: np.ndarray,
+def _enumerate_masked_nonedges(
+    edge_index: Tensor,
     num_nodes: int,
-    target: int,
-    rng: np.random.Generator,
-    eligible_nodes: Optional[np.ndarray],
-) -> np.ndarray:
-    candidate_codes = _enumerate_candidate_pair_codes(num_nodes, eligible_nodes)
+    eligible_nodes: np.ndarray,
+    max_endpoint_products: int = 8_000_000,
+) -> Optional[np.ndarray]:
+    """Enumerate masked nonedges when the endpoint product is reasonably small.
+
+    This exact path is important for small graphs and near-capacity requests,
+    where rejection sampling becomes inefficient precisely when all candidates
+    are needed for the oracle pool.
+    """
+    n = int(num_nodes)
+    eligible = _normalize_eligible_nodes(eligible_nodes, n)
+    assert eligible is not None
+    if int(eligible.size) * n > int(max_endpoint_products):
+        return None
+
+    all_nodes = np.arange(n, dtype=np.int64)
+    code_parts: list[np.ndarray] = []
+    chunk_size = max(1, int(max_endpoint_products // max(1, n)))
+    for start in range(0, eligible.size, chunk_size):
+        endpoints = eligible[start : start + chunk_size]
+        u = np.repeat(endpoints, n)
+        v = np.tile(all_nodes, endpoints.size)
+        nonself = u != v
+        u = u[nonself]
+        v = v[nonself]
+        lo = np.minimum(u, v)
+        hi = np.maximum(u, v)
+        code_parts.append(lo * np.int64(n) + hi)
+
+    if not code_parts:
+        return np.empty(0, dtype=np.int64)
+    allowed_codes = np.unique(np.concatenate(code_parts))
+    occupied_codes = _unique_undirected_codes(edge_index, n)
     if occupied_codes.size:
-        candidate_codes = candidate_codes[
-            ~np.isin(candidate_codes, occupied_codes, assume_unique=True)
-        ]
-    if target > int(candidate_codes.size):
-        raise RuntimeError(
-            f"internal nonedge-capacity mismatch: requested {target}, "
-            f"enumerated {candidate_codes.size}"
+        allowed_codes = np.setdiff1d(
+            allowed_codes,
+            occupied_codes,
+            assume_unique=True,
         )
-    if target == int(candidate_codes.size):
-        result = candidate_codes.copy()
-        rng.shuffle(result)
-        return result
-    selected_indices = rng.choice(candidate_codes.size, size=target, replace=False)
-    result = candidate_codes[selected_indices].copy()
-    rng.shuffle(result)
-    return result
+    return allowed_codes
 
 
 def sample_nonedges(
@@ -894,114 +976,141 @@ def sample_nonedges(
     seed: int,
     eligible_nodes: Optional[np.ndarray] = None,
 ) -> np.ndarray:
-    """Sample unique undirected nonedges, optionally touching eligible nodes.
-
-    The previous rejection-only implementation checked the capacity of the full
-    graph even when oracle candidates were restricted to eligible destinations.
-    On Chameleon this could request more restricted candidates than actually
-    exist and eventually raise ``nonedge sampling did not converge``. This
-    implementation computes the restricted capacity first and switches to exact
-    enumeration for small or near-saturated candidate spaces.
-    """
+    """Sample distinct simple nonedges without exceeding the masked capacity."""
     target = int(count)
     if target <= 0:
         return np.empty(0, dtype=np.int64)
 
     n = int(num_nodes)
-    eligible = _normalize_eligible_nodes(eligible_nodes, n)
-    occupied_codes = _unique_undirected_codes(edge_index, n)
-    capacity = _nonedge_capacity_from_codes(occupied_codes, n, eligible)
+    eligible_array = _normalize_eligible_nodes(eligible_nodes, n)
+    capacity = eligible_nonedges_capacity(
+        edge_index=edge_index,
+        num_nodes=n,
+        eligible_nodes=eligible_array,
+    )
     if target > capacity:
-        scope = "eligible-endpoint " if eligible is not None else ""
+        qualifier = " eligible" if eligible_array is not None else ""
         raise ValueError(
-            f"requested {target} {scope}nonedges, only {capacity} are available"
+            f"requested {target}{qualifier} nonedges, only {capacity} are available"
         )
 
     rng = np.random.default_rng(seed)
-    universe = _candidate_pair_count(n, eligible)
-    saturation = target / max(1, capacity)
-
-    # Exact enumeration is both faster and guaranteed to terminate on the
-    # filtered Wikipedia graphs, whose candidate universes are modest. It also
-    # handles requests that consume a large fraction of the restricted space.
-    enumeration_limit = 5_000_000
-    if universe <= enumeration_limit or (capacity <= enumeration_limit and saturation >= 0.20):
-        return _sample_nonedges_by_enumeration(
-            occupied_codes=occupied_codes,
+    # Use exact enumeration for small masked spaces or near-saturation requests.
+    if eligible_array is not None and (
+        int(eligible_array.size) * n <= 8_000_000
+        or target >= max(1, int(0.25 * capacity))
+    ):
+        enumerated = _enumerate_masked_nonedges(
+            edge_index=edge_index,
             num_nodes=n,
-            target=target,
-            rng=rng,
-            eligible_nodes=eligible,
+            eligible_nodes=eligible_array,
         )
+        if enumerated is not None:
+            if enumerated.size != capacity:
+                raise RuntimeError(
+                    "masked nonedge capacity and exact enumeration disagree: "
+                    f"capacity={capacity}, enumerated={enumerated.size}"
+                )
+            rng.shuffle(enumerated)
+            return enumerated[:target]
 
-    occupied = set(int(code) for code in occupied_codes)
+    occupied = set(int(code) for code in _unique_undirected_codes(edge_index, n))
+
+    # For masked sampling, draw uniformly from the allowed *undirected* pair
+    # space.  Choosing one eligible endpoint and one arbitrary endpoint
+    # over-samples eligible--eligible pairs by a factor of two because either
+    # endpoint can be selected first.
+    ineligible_array: Optional[np.ndarray] = None
+    eligible_pair_probability = 0.0
+    if eligible_array is not None:
+        eligible_lookup = np.zeros(n, dtype=bool)
+        eligible_lookup[eligible_array] = True
+        ineligible_array = np.flatnonzero(~eligible_lookup).astype(np.int64, copy=False)
+        eligible_count = int(eligible_array.size)
+        eligible_eligible_pairs = eligible_count * (eligible_count - 1) // 2
+        eligible_ineligible_pairs = eligible_count * int(ineligible_array.size)
+        allowed_pair_count = eligible_eligible_pairs + eligible_ineligible_pairs
+        if allowed_pair_count <= 0:
+            raise RuntimeError("eligible nonedge sampler has an empty allowed pair space")
+        eligible_pair_probability = eligible_eligible_pairs / allowed_pair_count
+
     accepted: set[int] = set()
-    no_progress_rounds = 0
-    max_rounds = 2_000
-    acceptance_fraction = capacity / max(1, universe)
+    attempts = 0
+    max_attempts = 2000
+    while len(accepted) < target:
+        attempts += 1
+        if attempts > max_attempts:
+            # A final exact fallback covers small masked graphs.  Large sparse
+            # graphs should converge through rejection well before this point.
+            if eligible_array is not None:
+                enumerated = _enumerate_masked_nonedges(
+                    edge_index=edge_index,
+                    num_nodes=n,
+                    eligible_nodes=eligible_array,
+                )
+                if enumerated is not None:
+                    rng.shuffle(enumerated)
+                    return enumerated[:target]
+            raise RuntimeError(
+                "nonedge sampling did not converge after capacity validation; "
+                f"requested={target}, capacity={capacity}, accepted={len(accepted)}"
+            )
 
-    for _ in range(max_rounds):
-        if len(accepted) >= target:
-            break
-        before = len(accepted)
-        remaining = target - before
-        expected_draws = int(math.ceil(1.5 * remaining / max(acceptance_fraction, 1e-6)))
-        batch = max(8192, min(2_000_000, expected_draws))
-
-        if eligible is None:
+        remaining = target - len(accepted)
+        # Oversample more aggressively as the request approaches capacity.
+        density_factor = 16 if target >= 0.1 * capacity else 8
+        batch = max(8192, min(2_000_000, remaining * density_factor))
+        if eligible_array is None:
             u = rng.integers(0, n, size=batch, dtype=np.int64)
             v = rng.integers(0, n, size=batch, dtype=np.int64)
         else:
-            eligible_endpoint = rng.choice(eligible, size=batch, replace=True)
-            other_endpoint = rng.integers(0, n, size=batch, dtype=np.int64)
-            flip = rng.random(batch) < 0.5
-            u = np.where(flip, eligible_endpoint, other_endpoint)
-            v = np.where(flip, other_endpoint, eligible_endpoint)
+            assert ineligible_array is not None
+            choose_eligible_pair = rng.random(batch) < eligible_pair_probability
+            eligible_pair_count = int(np.count_nonzero(choose_eligible_pair))
+            cross_pair_count = batch - eligible_pair_count
+            u = np.empty(batch, dtype=np.int64)
+            v = np.empty(batch, dtype=np.int64)
+
+            if eligible_pair_count:
+                eligible_count = int(eligible_array.size)
+                first_index = rng.integers(
+                    0, eligible_count, size=eligible_pair_count, dtype=np.int64
+                )
+                second_index = rng.integers(
+                    0, eligible_count - 1, size=eligible_pair_count, dtype=np.int64
+                )
+                second_index += second_index >= first_index
+                positions = np.flatnonzero(choose_eligible_pair)
+                u[positions] = eligible_array[first_index]
+                v[positions] = eligible_array[second_index]
+
+            if cross_pair_count:
+                positions = np.flatnonzero(~choose_eligible_pair)
+                u[positions] = rng.choice(
+                    eligible_array, size=cross_pair_count, replace=True
+                )
+                v[positions] = rng.choice(
+                    ineligible_array, size=cross_pair_count, replace=True
+                )
 
         nonself = u != v
-        if not np.any(nonself):
-            no_progress_rounds += 1
+        u = u[nonself]
+        v = v[nonself]
+        if u.size == 0:
             continue
-        lo = np.minimum(u[nonself], v[nonself])
-        hi = np.maximum(u[nonself], v[nonself])
+        lo = np.minimum(u, v)
+        hi = np.maximum(u, v)
         codes = np.unique(lo * np.int64(n) + hi)
-        if occupied_codes.size:
-            codes = codes[~np.isin(codes, occupied_codes, assume_unique=False)]
-        if accepted and codes.size:
-            accepted_array = np.fromiter(accepted, dtype=np.int64, count=len(accepted))
-            codes = codes[~np.isin(codes, accepted_array, assume_unique=False)]
-        if codes.size:
-            rng.shuffle(codes)
-            accepted.update(int(code) for code in codes[:remaining])
+        rng.shuffle(codes)
+        for code in codes:
+            integer = int(code)
+            if integer in occupied or integer in accepted:
+                continue
+            accepted.add(integer)
+            if len(accepted) >= target:
+                break
 
-        if len(accepted) == before:
-            no_progress_rounds += 1
-        else:
-            no_progress_rounds = 0
-
-        if no_progress_rounds >= 25:
-            break
-
-    if len(accepted) < target:
-        # A final exact fallback is safe only when the universe is bounded. The
-        # error message otherwise reports capacity/progress instead of an opaque
-        # convergence failure.
-        fallback_limit = 20_000_000
-        if universe <= fallback_limit:
-            return _sample_nonedges_by_enumeration(
-                occupied_codes=occupied_codes,
-                num_nodes=n,
-                target=target,
-                rng=rng,
-                eligible_nodes=eligible,
-            )
-        raise RuntimeError(
-            "nonedge sampling stalled despite sufficient capacity: "
-            f"sampled {len(accepted)}/{target}, capacity={capacity}, universe={universe}. "
-            "Reduce --oracle-max-candidates or --oracle-candidate-multiplier."
-        )
-
-    result = np.fromiter(accepted, dtype=np.int64, count=len(accepted))
+    result = np.asarray(sorted(accepted), dtype=np.int64)
     rng.shuffle(result)
     return result[:target]
 
@@ -1178,9 +1287,15 @@ def apply_corruption_plan(
     if plan.kind in {"random_addition", "oracle_negative"}:
         target = int(round(corruption_rate * plan.original_unique_edges))
         if target > int(plan.addition_codes.size):
-            raise ValueError(
-                f"corruption plan contains {plan.addition_codes.size} additions, requested {target}"
-            )
+            if plan.kind == "oracle_negative" and plan.addition_codes.size > 0:
+                # A near-complete graph may not have enough distinct nonedges to
+                # reach the requested ratio.  Saturate rather than dropping the
+                # Oracle curve; actual_corruption_rate records the realized value.
+                target = int(plan.addition_codes.size)
+            else:
+                raise ValueError(
+                    f"corruption plan contains {plan.addition_codes.size} additions, requested {target}"
+                )
         selected = plan.addition_codes[:target]
         if selected.size == 0:
             data.edge_index = clean_edge_index
@@ -1223,7 +1338,7 @@ def apply_corruption_plan(
         available_changed = 2 * available_operation_count
         achievable_rate = available_changed / max(1, plan.original_unique_edges)
         shortfall_rate = corruption_rate - achievable_rate
-        # Accept only a numerically negligible near-1.0 shortfall (for example,
+        # Accept only a numerically negligible near-target shortfall (for example,
         # one final swap on a large graph). Larger shortfalls are skipped by the
         # per-rate error isolation in run_one_dataset_pair.
         tolerance = min(5e-3, max(1e-3, 2.0 / max(1, plan.original_unique_edges)))
@@ -1923,7 +2038,10 @@ def train_model(
         if epoch % config.eval_every != 0 and epoch != config.epochs:
             continue
         train_acc, val_acc, test_acc = evaluate_model(model, data)
-        improved = (val_acc, train_acc) > (best_val, best_train)
+        # The manuscript selects only by validation score.  Using training
+        # accuracy as a tie-breaker biases tiny validation splits toward later,
+        # more overfit validation-selected states and can depress the frozen LearnedGate result.
+        improved = val_acc > best_val + 1e-12
         if improved:
             best_val = val_acc
             best_train = train_acc
@@ -1937,7 +2055,7 @@ def train_model(
             break
 
     if best_state is None:
-        raise RuntimeError("training completed without a valid checkpoint")
+        raise RuntimeError("training completed without a valid validation-selected state")
     model.load_state_dict(to_device_state(best_state, device))
     train_acc, val_acc, test_acc = evaluate_model(model, data)
     return {
@@ -1948,7 +2066,6 @@ def train_model(
         "best_val_during_training": float(best_val),
         "test_at_best_val": float(best_test),
         "last_loss": last_loss,
-        "state_dict": best_state,
     }
 
 
@@ -1983,7 +2100,10 @@ def build_projection_reference(
     classifier_weight = model.classifier.weight
     directions = classifier_weight[y] - classifier_weight[rival]
     directions = directions / (directions.norm(dim=-1, keepdim=True) + 1e-12)
-    directions = directions * eligible.unsqueeze(-1).to(directions.dtype)
+    # Keep directions for every node.  Diagnostics still use ``eligible`` to
+    # decide which destinations count, while the oracle candidate builder may
+    # broaden only its *candidate-search* scope when a clean-correct test mask
+    # cannot supply enough distinct nonedges at high corruption ratios.
     return logits, directions, eligible, margin, rival
 
 
@@ -2210,6 +2330,19 @@ def score_oracle_candidate_codes(
     scores = np.empty(candidate_codes.size, dtype=float)
     device = directions.device
 
+    # These node-side projections do not depend on the candidate edge chunk.
+    # Caching them avoids repeating the O(n P d^2) work for every chunk.
+    projected_layers: list[tuple[ResearchGARCLayer, Tensor, Tensor, Tensor]] = []
+    for layer, hidden in zip(model.layers, layer_inputs, strict=True):
+        projected_layers.append(
+            (
+                layer,
+                hidden,
+                torch.einsum("nd,pod->npo", hidden, layer.W_T),
+                torch.einsum("nd,pod->npo", hidden, layer.W_C),
+            )
+        )
+
     for start in range(0, candidate_codes.size, max(1, int(chunk_size))):
         stop = min(candidate_codes.size, start + max(1, int(chunk_size)))
         chunk = candidate_codes[start:stop]
@@ -2223,10 +2356,8 @@ def score_oracle_candidate_codes(
         pair_sum = torch.zeros(batch_size, dtype=directions.dtype, device=device)
         pair_count = torch.zeros(batch_size, dtype=directions.dtype, device=device)
 
-        for layer, hidden in zip(model.layers, layer_inputs, strict=True):
+        for layer, hidden, T_all, C_all in projected_layers:
             _, omega, alpha, _, _, _ = layer.compute_coefficients(hidden, edge_index)
-            T_all = torch.einsum("nd,pod->npo", hidden, layer.W_T)
-            C_all = torch.einsum("nd,pod->npo", hidden, layer.W_C)
             direction_dst = directions[dst]
             utilities: list[Tensor] = []
             for port in range(layer.ports):
@@ -2264,70 +2395,156 @@ def build_oracle_negative_plan(
     max_candidates: int,
     chunk_size: int,
 ) -> CorruptionPlan:
+    """Build a nested oracle-injection plan with a capacity-safe candidate pool.
+
+    The preferred search scope is the clean-correct test mask used by the RQ4
+    diagnostics.  If that scope cannot realize the requested maximum number of
+    distinct injected edges, the search expands deterministically to all test
+    nodes and finally all graph nodes.  The diagnostic mask itself is unchanged.
+    This prevents a missing Oracle-negative curve while recording the selected
+    search scope in the raw result metadata.
+    """
+    num_nodes = int(clean_data.num_nodes)
     original_count = int(
-        _unique_undirected_codes(clean_data.edge_index, int(clean_data.num_nodes)).size
+        _unique_undirected_codes(clean_data.edge_index, num_nodes).size
     )
-    target = int(round(float(max_rate) * original_count))
-    if target <= 0:
-        return CorruptionPlan(kind="oracle_negative", original_unique_edges=original_count)
-
-    requested_candidate_count = max(
-        target, int(math.ceil(target * float(candidate_multiplier)))
-    )
-    candidate_count = min(requested_candidate_count, int(max_candidates))
-    if candidate_count < target:
-        raise ValueError("oracle candidate cap is smaller than the required corruption set")
-
-    eligible_nodes = torch.nonzero(eligible_mask, as_tuple=False).flatten().detach().cpu().numpy()
-    candidate_capacity = nonedge_capacity(
-        edge_index=clean_data.edge_index,
-        num_nodes=int(clean_data.num_nodes),
-        eligible_nodes=eligible_nodes,
-    )
-    if candidate_capacity < target:
-        raise ValueError(
-            "oracle corruption cannot realize the requested maximum ratio: "
-            f"need {target} eligible-endpoint nonedges, only {candidate_capacity} exist"
+    requested_target = int(round(float(max_rate) * original_count))
+    if requested_target <= 0:
+        return CorruptionPlan(
+            kind="oracle_negative",
+            original_unique_edges=original_count,
+            metadata={
+                "candidate_scope": "clean_correct_test",
+                "candidate_capacity": 0,
+                "requested_target_edges": 0,
+                "realized_target_edges": 0,
+                "saturated": False,
+            },
         )
-    if candidate_count > candidate_capacity:
+
+    primary_mask = eligible_mask.bool()
+    test_mask = clean_data.test_mask.bool()
+    all_mask = torch.ones(num_nodes, dtype=torch.bool, device=eligible_mask.device)
+    scope_candidates: list[tuple[str, Tensor]] = [
+        ("clean_correct_test", primary_mask),
+        ("all_test", test_mask),
+        ("all_nodes", all_mask),
+    ]
+
+    unique_scopes: list[tuple[str, Tensor]] = []
+    seen_scope_keys: set[bytes] = set()
+    for scope_name, scope_mask in scope_candidates:
+        scope_key = scope_mask.detach().cpu().numpy().astype(np.uint8, copy=False).tobytes()
+        if scope_key in seen_scope_keys:
+            continue
+        seen_scope_keys.add(scope_key)
+        unique_scopes.append((scope_name, scope_mask))
+
+    selected_scope_name = "all_nodes"
+    selected_scope_mask = all_mask
+    selected_capacity = 0
+    scope_capacities: dict[str, int] = {}
+    for scope_name, scope_mask in unique_scopes:
+        scope_nodes = torch.nonzero(scope_mask, as_tuple=False).flatten().detach().cpu().numpy()
+        capacity = eligible_nonedges_capacity(
+            edge_index=clean_data.edge_index,
+            num_nodes=num_nodes,
+            eligible_nodes=scope_nodes,
+        )
+        scope_capacities[scope_name] = int(capacity)
+        selected_scope_name = scope_name
+        selected_scope_mask = scope_mask
+        selected_capacity = int(capacity)
+        if capacity >= requested_target:
+            break
+
+    realized_target = min(requested_target, selected_capacity)
+    if realized_target <= 0:
+        raise RuntimeError(
+            "oracle injection has no available nonedges even after expanding "
+            "the candidate scope to all nodes"
+        )
+    saturated = realized_target < requested_target
+    if selected_scope_name != "clean_correct_test":
         warnings.warn(
-            "oracle candidate request exceeds the eligible-endpoint nonedge space; "
-            f"capping {candidate_count} candidates to the exact capacity "
-            f"{candidate_capacity}. The requested corruption set of {target} edges "
-            "remains feasible.",
+            "Oracle-negative candidate search expanded from clean-correct test "
+            f"nodes to {selected_scope_name!r} so the requested curve remains "
+            "defined at high corruption ratios. The diagnostic eligible mask is "
+            "unchanged.",
             RuntimeWarning,
             stacklevel=2,
         )
-        candidate_count = candidate_capacity
+    if saturated:
+        warnings.warn(
+            "The graph does not contain enough nonedges to realize the requested "
+            f"oracle maximum: requested={requested_target}, available={realized_target}. "
+            "Positive rates above the available maximum will use the saturated "
+            "oracle graph and report the lower actual_corruption_rate.",
+            RuntimeWarning,
+            stacklevel=2,
+        )
 
+    requested_candidates = max(
+        realized_target,
+        int(math.ceil(realized_target * float(candidate_multiplier))),
+    )
+    effective_max_candidates = max(int(max_candidates), realized_target)
+    if int(max_candidates) < realized_target:
+        warnings.warn(
+            "oracle-max-candidates is smaller than the required injected-edge count; "
+            f"promoting the effective cap from {max_candidates} to {realized_target}",
+            RuntimeWarning,
+            stacklevel=2,
+        )
+    candidate_count = min(
+        requested_candidates,
+        effective_max_candidates,
+        selected_capacity,
+    )
+    if candidate_count < realized_target:
+        raise RuntimeError(
+            "capacity-safe oracle pool is unexpectedly smaller than the realized target: "
+            f"pool={candidate_count}, target={realized_target}"
+        )
+
+    candidate_nodes = (
+        torch.nonzero(selected_scope_mask, as_tuple=False)
+        .flatten()
+        .detach()
+        .cpu()
+        .numpy()
+    )
     candidates = sample_nonedges(
         edge_index=clean_data.edge_index,
-        num_nodes=int(clean_data.num_nodes),
+        num_nodes=num_nodes,
         count=candidate_count,
         seed=seed,
-        eligible_nodes=eligible_nodes,
+        eligible_nodes=candidate_nodes,
     )
     scores = score_oracle_candidate_codes(
         model=model,
         layer_inputs=layer_inputs,
         candidate_codes=candidates,
-        num_nodes=int(clean_data.num_nodes),
+        num_nodes=num_nodes,
         directions=directions,
-        eligible_mask=eligible_mask,
+        eligible_mask=selected_scope_mask,
         chunk_size=chunk_size,
     )
     order = np.argsort(scores, kind="mergesort")
-    selected = candidates[order[:target]]
-    selected_scores = scores[order[:target]]
+    selected = candidates[order[:realized_target]]
+    selected_scores = scores[order[:realized_target]]
     return CorruptionPlan(
         kind="oracle_negative",
         original_unique_edges=original_count,
         addition_codes=selected,
         metadata={
             "candidate_count": int(candidate_count),
-            "requested_candidate_count": int(requested_candidate_count),
-            "candidate_capacity": int(candidate_capacity),
-            "candidate_count_capped": bool(candidate_count < requested_candidate_count),
+            "candidate_scope": selected_scope_name,
+            "candidate_capacity": int(selected_capacity),
+            "scope_capacities": scope_capacities,
+            "requested_target_edges": int(requested_target),
+            "realized_target_edges": int(realized_target),
+            "saturated": bool(saturated),
             "selected_negative_fraction": float(np.mean(selected_scores < 0.0)),
             "selected_score_mean": float(selected_scores.mean()),
             "selected_score_max": float(selected_scores.max()),
@@ -2395,6 +2612,11 @@ RAW_COLUMNS = [
     "q_original_mean",
     "q_injected_mean",
     "oracle_candidate_count",
+    "oracle_candidate_scope",
+    "oracle_candidate_capacity",
+    "oracle_requested_target_edges",
+    "oracle_realized_target_edges",
+    "oracle_saturated",
     "oracle_selected_negative_fraction",
     "oracle_selected_score_mean",
     "oracle_selected_score_max",
@@ -2472,6 +2694,87 @@ def successful_keys(frame: pd.DataFrame, experiment_id: str) -> set[tuple[Any, .
     return {result_key(row) for row in subset.to_dict(orient="records")}
 
 
+def _validate_complete_experiment_grid(
+    raw_frame: pd.DataFrame,
+    experiment_id: str,
+    results_dir: Path,
+) -> pd.DataFrame:
+    """Return latest rows only after validating the configured result grid.
+
+    Aggregating only successful rows silently changes the dataset/seed mix when
+    a corruption plan or evaluation fails.  That can make a high-rate curve look
+    better or worse simply because difficult cells disappeared.
+    """
+    experiment_rows = raw_frame[
+        raw_frame["experiment_id"].astype(str) == str(experiment_id)
+    ].copy()
+    if experiment_rows.empty:
+        raise ValueError(f"no rows exist for experiment_id={experiment_id}")
+
+    latest_by_key: dict[tuple[Any, ...], dict[str, Any]] = {}
+    for row in experiment_rows.to_dict(orient="records"):
+        latest_by_key[result_key(row)] = row
+
+    config_path = Path(results_dir) / f"config_{experiment_id}.json"
+    expected_keys: set[tuple[Any, ...]] = set()
+    if config_path.exists():
+        try:
+            payload = json.loads(config_path.read_text(encoding="utf-8"))
+            for dataset_id in payload["datasets"]:
+                for split, seed in payload["run_pairs"]:
+                    for corruption_type in payload["corruption_types"]:
+                        for rate in payload["corruption_rates"]:
+                            for gate_mode in payload["gate_modes"]:
+                                expected_keys.add(
+                                    (
+                                        str(experiment_id),
+                                        int(dataset_id),
+                                        int(split),
+                                        int(seed),
+                                        str(corruption_type),
+                                        round(float(rate), 10),
+                                        str(gate_mode),
+                                    )
+                                )
+        except (KeyError, TypeError, ValueError, json.JSONDecodeError) as error:
+            raise ValueError(f"invalid experiment config {config_path}: {error}") from error
+    else:
+        warnings.warn(
+            f"experiment config is missing: {config_path}; completeness can only be "
+            "checked for keys already present in the raw CSV",
+            RuntimeWarning,
+            stacklevel=2,
+        )
+        expected_keys = set(latest_by_key)
+
+    missing = sorted(expected_keys.difference(latest_by_key), key=str)
+    failed = sorted(
+        (
+            key,
+            str(latest_by_key[key].get("error", "")),
+        )
+        for key in expected_keys.intersection(latest_by_key)
+        if str(latest_by_key[key].get("status", "")) != "ok"
+    )
+    if missing or failed:
+        details: list[str] = []
+        if missing:
+            details.append(
+                f"missing={len(missing)} (examples: {missing[:3]})"
+            )
+        if failed:
+            details.append(
+                f"failed={len(failed)} (examples: {failed[:3]})"
+            )
+        raise ValueError(
+            "RQ4 result grid is incomplete; refusing to aggregate a changing "
+            "dataset/split/seed composition. " + "; ".join(details)
+        )
+
+    ordered_rows = [latest_by_key[key] for key in sorted(expected_keys, key=str)]
+    return pd.DataFrame(ordered_rows, columns=RAW_COLUMNS)
+
+
 def aggregate_numeric_group(
     frame: pd.DataFrame,
     group_columns: Sequence[str],
@@ -2497,9 +2800,11 @@ def write_aggregate_csvs(
     experiment_id: str,
     results_dir: Path,
 ) -> dict[str, Path]:
-    successful = raw_frame[
-        (raw_frame["experiment_id"] == experiment_id) & (raw_frame["status"] == "ok")
-    ].copy()
+    successful = _validate_complete_experiment_grid(
+        raw_frame=raw_frame,
+        experiment_id=experiment_id,
+        results_dir=results_dir,
+    )
     if successful.empty:
         raise ValueError("no successful RQ4 runs are available for aggregation")
 
@@ -2524,6 +2829,7 @@ def write_aggregate_csvs(
         successful,
         group_columns=["dataset", "corruption_type", "corruption_rate", "gate_mode"],
         value_columns=[
+            "actual_corruption_rate",
             "test",
             "test_margin",
             "accuracy_change_pp",
@@ -2537,6 +2843,7 @@ def write_aggregate_csvs(
         learned,
         group_columns=["dataset", "corruption_type", "corruption_rate"],
         value_columns=[
+            "actual_corruption_rate",
             "projected_negative_auprc",
             "projected_negative_prevalence",
             "participation_mass_ratio_mean",
@@ -2566,6 +2873,8 @@ def write_aggregate_csvs(
 
 # -----------------------------------------------------------------------------
 # Integrated RQ4 visualization
+# Ported intact from the original RQ4 script.  It is available automatically
+# after run/aggregate and directly through ``--mode visualize``.
 # -----------------------------------------------------------------------------
 
 
@@ -2681,6 +2990,37 @@ def _prepare_pooled_diagnostic_curve(
         )
         means[rate_index], sems[rate_index] = _mean_and_sem(values)
     return means, sems
+
+
+def _require_complete_oracle_curve(
+    diagnostics_frame: pd.DataFrame,
+    rates: Sequence[float],
+    metric_columns: Sequence[str],
+    source: Path,
+) -> None:
+    """Refuse to save a figure with a one-point or broken Oracle curve."""
+    oracle = diagnostics_frame[
+        diagnostics_frame["corruption_type"].astype(str) == "oracle_negative"
+    ]
+    # Custom/smoke protocols may intentionally omit oracle injection. In that
+    # case there is no oracle curve to validate, and the remaining measured
+    # corruption curves should still be visualized end to end.
+    if oracle.empty:
+        return
+    missing: list[str] = []
+    for rate in rates:
+        subset = _frame_at_rate(oracle, rate)
+        for column in metric_columns:
+            values = pd.to_numeric(subset[column], errors="coerce").to_numpy(dtype=float)
+            if not np.isfinite(values).any():
+                missing.append(f"rate={float(rate):g}, metric={column}")
+    if missing:
+        detail = "; ".join(missing)
+        raise ValueError(
+            "Oracle-negative diagnostics are incomplete, so the figure would contain "
+            f"a broken Oracle line. Missing: {detail}. Inspect oracle_negative error "
+            f"rows in rq4_raw_runs.csv before plotting {source}."
+        )
 
 
 def _configure_matplotlib(plt: Any) -> None:
@@ -2843,7 +3183,6 @@ def _plot_diagnostic_axis(
     ylabel: str,
 ) -> None:
     markers = ["o", "s", "^", "D", "v"]
-    line_styles = ["-", "--", "-.", ":", "-"]
     for corruption_index, corruption_name in enumerate(corruption_names):
         _plot_curve_with_sem(
             axis,
@@ -2852,7 +3191,7 @@ def _plot_diagnostic_axis(
             sems[corruption_index],
             FIGURE_CORRUPTION_LABELS.get(corruption_name, corruption_name),
             markers[corruption_index % len(markers)],
-            line_styles[corruption_index % len(line_styles)],
+            "-",
         )
     _set_auto_ylim_from_all_series(
         axis,
@@ -2878,7 +3217,7 @@ def _plot_deviation_axis(
         axis, rates, observed_mean, observed_sem, "Observed", "o", "-"
     )
     _plot_curve_with_sem(
-        axis, rates, bound_mean, bound_sem, "Upper bound", "s", "--"
+        axis, rates, bound_mean, bound_sem, "Upper bound", "s", "-"
     )
     _set_auto_ylim_from_all_series(
         axis,
@@ -2957,6 +3296,13 @@ def generate_rq4_png(
     )
     if not rates:
         raise ValueError("no finite corruption rates are available for plotting")
+
+    _require_complete_oracle_curve(
+        diagnostics_frame=diagnostics_frame,
+        rates=rates,
+        metric_columns=[auprc_column, mass_column],
+        source=diagnostics_csv,
+    )
 
     gate_names, accuracy_mean, accuracy_sem = _prepare_accuracy_curves(
         accuracy_frame, rates
@@ -3066,6 +3412,7 @@ def make_experiment_id(
     args: argparse.Namespace,
     datasets: Sequence[int],
     run_pairs: Sequence[tuple[int, int]],
+    run_nonce: str,
 ) -> str:
     payload = {
         "main_sha256": file_sha256(main_path),
@@ -3081,6 +3428,7 @@ def make_experiment_id(
         "oracle_max_candidates": int(args.oracle_max_candidates),
         "strict_filtered_wikipedia": bool(args.strict_filtered_wikipedia),
         "script_version": SCRIPT_VERSION,
+        "run_nonce": str(run_nonce),
     }
     return stable_json_hash(payload)
 
@@ -3144,6 +3492,27 @@ def _append_error_rows(
     return raw_frame
 
 
+def _remove_pair_rows(
+    frame: pd.DataFrame,
+    experiment_id: str,
+    dataset_id: int,
+    split: int,
+    seed: int,
+) -> pd.DataFrame:
+    if frame.empty:
+        return frame
+    dataset_values = pd.to_numeric(frame["dataset_id"], errors="coerce")
+    split_values = pd.to_numeric(frame["split"], errors="coerce")
+    seed_values = pd.to_numeric(frame["seed"], errors="coerce")
+    pair_mask = (
+        frame["experiment_id"].astype(str).eq(str(experiment_id))
+        & dataset_values.eq(int(dataset_id))
+        & split_values.eq(int(split))
+        & seed_values.eq(int(seed))
+    )
+    return frame.loc[~pair_mask].reset_index(drop=True)
+
+
 def run_one_dataset_pair(
     base: ModuleType,
     dataset_id: int,
@@ -3158,34 +3527,23 @@ def run_one_dataset_pair(
     node_path: Path,
     node_frame: pd.DataFrame,
 ) -> tuple[pd.DataFrame, pd.DataFrame]:
+    # Every invocation is a fresh experiment. Remove any accidental rows with
+    # the same run id and train a newly initialized model; never resume or skip.
+    raw_frame = _remove_pair_rows(
+        raw_frame, experiment_id, dataset_id, split_index, seed
+    )
+    node_frame = _remove_pair_rows(
+        node_frame, experiment_id, dataset_id, split_index, seed
+    )
+    atomic_write_dataframe(raw_frame, raw_path)
+    if node_path.exists() or not node_frame.empty:
+        atomic_write_dataframe(node_frame, node_path)
     completed = successful_keys(raw_frame, experiment_id)
-    requested_keys = [
-        result_key(
-            _row_template(
-                experiment_id=experiment_id,
-                dataset_id=dataset_id,
-                split=split_index,
-                seed=seed,
-                corruption_type=corruption_type,
-                corruption_rate=rate,
-                gate_mode=gate_mode,
-            )
-        )
-        for corruption_type in args.corruption_types
-        for rate in args.corruption_rates
-        for gate_mode in args.gate_modes
-    ]
-    """if not args.force and all(key in completed for key in requested_keys):
-        print(
-            f"[rq4] {DATASET_ID_TO_NAME[dataset_id]} split={split_index} seed={seed} "
-            "[skip complete]"
-        )
-        return raw_frame, node_frame"""
 
     prefix = f"[rq4/train-clean] {DATASET_ID_TO_NAME[dataset_id]} split={split_index} seed={seed}"
     print(prefix)
     try:
-        #set_seed(seed)
+        set_seed(seed)
         _, clean_data, selected_split, loader_name = load_dataset_for_run(
             base=base,
             data_id=dataset_id,
@@ -3199,9 +3557,27 @@ def run_one_dataset_pair(
         )
         model = build_model(clean_data, config, device)
         parameters = parameter_count(model)
+        training: dict[str, Any]
+        seconds_train: float
+
         training_start = time.perf_counter()
         training = train_model(model, clean_data, config, device)
         seconds_train = time.perf_counter() - training_start
+
+        required_training_fields = {
+            "train",
+            "val",
+            "test",
+            "best_epoch",
+            "best_val_during_training",
+            "test_at_best_val",
+            "last_loss",
+        }
+        missing_training_fields = sorted(required_training_fields.difference(training))
+        if missing_training_fields:
+            raise ValueError(
+                f"training metadata is incomplete: {missing_training_fields}"
+            )
 
         _, directions, eligible_mask, _, rivals = build_projection_reference(
             model=model,
@@ -3226,6 +3602,10 @@ def run_one_dataset_pair(
         )
         clean_results["LearnedGate"] = learned_clean
         clean_layer_inputs = learned_clean["layer_inputs"]
+        if abs(float(learned_clean["test"]) - float(training["test"])) > 1e-8:
+            raise RuntimeError(
+                "clean LearnedGate evaluation does not match the validation-selected model state"
+            )
 
         for gate_mode in args.gate_modes:
             if gate_mode == "LearnedGate":
@@ -3449,6 +3829,17 @@ def run_one_dataset_pair(
                         "seconds_eval": measured["seconds_eval"],
                         **diagnostics,
                         "oracle_candidate_count": plan.metadata.get("candidate_count", np.nan),
+                        "oracle_candidate_scope": plan.metadata.get("candidate_scope", ""),
+                        "oracle_candidate_capacity": plan.metadata.get(
+                            "candidate_capacity", np.nan
+                        ),
+                        "oracle_requested_target_edges": plan.metadata.get(
+                            "requested_target_edges", np.nan
+                        ),
+                        "oracle_realized_target_edges": plan.metadata.get(
+                            "realized_target_edges", np.nan
+                        ),
+                        "oracle_saturated": plan.metadata.get("saturated", np.nan),
                         "oracle_selected_negative_fraction": plan.metadata.get(
                             "selected_negative_fraction", np.nan
                         ),
@@ -3525,23 +3916,27 @@ def run_one_dataset_pair(
 
 def build_parser() -> argparse.ArgumentParser:
     parser = argparse.ArgumentParser(
-        description="Run the clean-trained frozen-checkpoint GARC RQ4 protocol.",
+        description="Run fresh RQ4 training, evaluation, aggregation, and visualization end to end.",
         formatter_class=argparse.ArgumentDefaultsHelpFormatter,
     )
     parser.add_argument("--main", type=Path, default=Path("main.py"), help="main.py source")
     parser.add_argument(
         "--mode",
-        choices=["run", "aggregate"],
+        choices=["run", "aggregate", "visualize"],
         default="run",
-        help="run experiments or regenerate aggregate CSV files and the PNG",
+        help=(
+            "run a fresh end-to-end experiment (training + measurement + aggregation + PNG), "
+            "regenerate aggregates, or render an existing aggregate PNG"
+        ),
     )
     parser.add_argument(
         "--dataset",
         type=str,
         default="Texas",
         help=(
-            "single dataset name or numeric id to evaluate; examples: Actor, "
-            "Chameleon, Texas, 5, 3, or 7"
+            "dataset name/id or an alias such as rq4, hetero, modern, or all; "
+            "examples: Roman-Empire, Minesweeper, Amazon-Ratings, Actor, "
+            "Chameleon, Texas, 0, 1, 2, or rq4"
         ),
     )
     parser.add_argument(
@@ -3550,24 +3945,56 @@ def build_parser() -> argparse.ArgumentParser:
         default=None,
         help=argparse.SUPPRESS,
     )
-    parser.add_argument("--seed", type=int, default=0)
+    parser.add_argument(
+        "--seed",
+        type=int,
+        default=None,
+        help="explicit reproducibility seed; omitted by default so every execution gets a new seed",
+    )
     parser.add_argument("--split", type=int, default=0)
-    parser.add_argument("--seeds", type=str, default=None)
+    parser.add_argument(
+        "--seeds",
+        type=str,
+        default=None,
+        help="explicit comma-separated reproducibility seeds; overrides automatic fresh seeds",
+    )
     parser.add_argument("--splits", type=str, default=None)
+    parser.add_argument(
+        "--runs",
+        type=int,
+        default=1,
+        help="number of fresh random-seed runs per split when --seed/--seeds are omitted",
+    )
     parser.add_argument("--device", type=str, default="cuda" if torch.cuda.is_available() else "cpu")
     parser.add_argument("--results-dir", type=Path, default=Path("results_rq4"))
     parser.add_argument(
+        "--aggregate-experiment-id",
+        type=str,
+        default=None,
+        help=(
+            "experiment_id to aggregate; required when rq4_raw_runs.csv contains "
+            "more than one experiment"
+        ),
+    )
+    parser.add_argument(
         "--figure-output",
         type=Path,
-        default=Path("Figures/rq4.png"),
-        help="output path for the integrated 2x2 RQ4 PNG",
+        default=DEFAULT_FIGURE_OUTPUT,
+        help=(
+            "output path for the integrated 2x2 RQ4 PNG; used after final result "
+            "aggregation in run mode and directly in aggregate/visualize modes"
+        ),
     )
     parser.add_argument(
         "--no-figure",
         action="store_true",
         help="write CSV files without generating the PNG",
     )
-    parser.add_argument("--force", action="store_true")
+    parser.add_argument(
+        "--force",
+        action="store_true",
+        help="legacy compatibility flag; fresh run mode already retrains every model from scratch",
+    )
     parser.add_argument("--fail-fast", action="store_true")
     parser.add_argument("--smoke", action="store_true")
     parser.add_argument(
@@ -3598,12 +4025,12 @@ def build_parser() -> argparse.ArgumentParser:
         type=str,
         default="random_addition,degree_swap,oracle_negative",
     )
-    parser.add_argument("--corruption-rates", type=str, default="0,0.1,0.25,0.5,1.0")
+    parser.add_argument("--corruption-rates", type=str, default=DEFAULT_CORRUPTION_RATES)
     parser.add_argument("--oracle-candidate-multiplier", type=float, default=50.0)
     parser.add_argument("--oracle-max-candidates", type=int, default=250000)
     parser.add_argument("--oracle-chunk-size", type=int, default=8192)
 
-    parser.add_argument("--epochs", type=int, default=300)
+    parser.add_argument("--epochs", type=int, default=500)
     parser.add_argument("--patience", type=int, default=200)
     parser.add_argument("--eval-every", type=int, default=1)
     parser.add_argument("--lr", type=float, default=1e-3)
@@ -3680,7 +4107,9 @@ def normalize_protocol_args(args: argparse.Namespace) -> None:
             stacklevel=2,
         )
         args.dataset = args.datasets
-    args.dataset_id = parse_single_dataset(args.dataset)
+    args.dataset_ids = parse_datasets(args.dataset)
+    # Preserve the old attribute for external callers that pass one dataset.
+    args.dataset_id = args.dataset_ids[0] if len(args.dataset_ids) == 1 else None
 
     args.gate_modes = GATE_MODES if str(args.gate_modes).lower() == "all" else parse_csv_list(args.gate_modes)
     unknown_gates = [mode for mode in args.gate_modes if mode not in GATE_MODES]
@@ -3711,6 +4140,8 @@ def normalize_protocol_args(args: argparse.Namespace) -> None:
 
 
 def validate_args(args: argparse.Namespace, config: CoreConfig) -> None:
+    if args.runs <= 0:
+        raise ValueError("runs must be positive")
     if not args.run_pairs:
         raise ValueError("at least one split-seed pair is required")
     if any(split < 0 for split, _ in args.run_pairs):
@@ -3733,8 +4164,10 @@ def validate_args(args: argparse.Namespace, config: CoreConfig) -> None:
         raise ValueError("LearnedGate must be included because it defines the primary diagnostics")
     if not args.corruption_types:
         raise ValueError("at least one corruption type is required")
-    if any(rate < 0.0 or rate > 1.0 for rate in args.corruption_rates):
-        raise ValueError("corruption rates must be within [0,1]")
+    if any(rate < 0.0 or rate > MAX_CORRUPTION_RATE for rate in args.corruption_rates):
+        raise ValueError(
+            f"corruption rates must be within [0,{MAX_CORRUPTION_RATE:g}]"
+        )
     if not any(math.isclose(rate, 0.0, abs_tol=1e-12) for rate in args.corruption_rates):
         raise ValueError("corruption rates must include 0")
     if args.oracle_candidate_multiplier < 1.0:
@@ -3746,10 +4179,11 @@ def validate_args(args: argparse.Namespace, config: CoreConfig) -> None:
 def apply_smoke_overrides(args: argparse.Namespace) -> None:
     args.dataset = "Texas"
     args.datasets = None
-    args.seed = 0
+    args.seed = None
     args.split = 0
     args.seeds = None
     args.splits = None
+    args.runs = 1
     args.epochs = 3
     args.patience = 3
     args.eval_every = 1
@@ -3773,13 +4207,29 @@ def main() -> int:
     config = config_from_args(args)
     validate_args(args, config)
 
-    args.results_dir.mkdir(parents=True, exist_ok=True)
-    raw_path = args.results_dir / "rq4_raw_runs.csv"
-    node_path = args.results_dir / "rq4_node_layer_diagnostics.csv"
-    raw_frame = load_table(raw_path, RAW_COLUMNS)
-    node_frame = load_table(node_path, NODE_DIAGNOSTIC_COLUMNS)
+    base_results_dir = Path(args.results_dir)
+    base_results_dir.mkdir(parents=True, exist_ok=True)
+
+    if args.mode == "visualize":
+        if args.no_figure:
+            raise ValueError("--no-figure cannot be used with --mode visualize")
+        accuracy_path = base_results_dir / "rq4_accuracy_change.csv"
+        diagnostics_path = base_results_dir / "rq4_diagnostics.csv"
+        output_path = args.figure_output or DEFAULT_FIGURE_OUTPUT
+        figure_path = generate_rq4_png(
+            accuracy_csv=accuracy_path,
+            diagnostics_csv=diagnostics_path,
+            output_path=output_path,
+        )
+        print("Visualized existing RQ4 aggregates:")
+        print(f"  {accuracy_path}")
+        print(f"  {diagnostics_path}")
+        print(f"  {figure_path}")
+        return 0
 
     if args.mode == "aggregate":
+        raw_path = base_results_dir / "rq4_raw_runs.csv"
+        raw_frame = load_table(raw_path, RAW_COLUMNS)
         experiment_ids = [
             value
             for value in raw_frame["experiment_id"].astype(str).unique().tolist()
@@ -3787,9 +4237,22 @@ def main() -> int:
         ]
         if not experiment_ids:
             raise ValueError("no experiment id is available in rq4_raw_runs.csv")
-        experiment_id = experiment_ids[-1]
+        if args.aggregate_experiment_id is not None:
+            experiment_id = str(args.aggregate_experiment_id)
+            if experiment_id not in experiment_ids:
+                raise ValueError(
+                    f"unknown aggregate experiment_id={experiment_id!r}; "
+                    f"available={experiment_ids}"
+                )
+        elif len(experiment_ids) == 1:
+            experiment_id = experiment_ids[0]
+        else:
+            raise ValueError(
+                "rq4_raw_runs.csv contains multiple experiment ids; pass "
+                f"--aggregate-experiment-id with one of {experiment_ids}"
+            )
         try:
-            created = write_aggregate_csvs(raw_frame, experiment_id, args.results_dir)
+            created = write_aggregate_csvs(raw_frame, experiment_id, base_results_dir)
         except ValueError as error:
             print(f"[rq4/aggregate] {error}", file=sys.stderr)
             return 1
@@ -3798,7 +4261,7 @@ def main() -> int:
             figure_path = generate_rq4_png(
                 accuracy_csv=created["accuracy"],
                 diagnostics_csv=created["diagnostics"],
-                output_path=args.figure_output,
+                output_path=args.figure_output or DEFAULT_FIGURE_OUTPUT,
             )
         print(f"Aggregated experiment_id={experiment_id}")
         for path in created.values():
@@ -3807,25 +4270,41 @@ def main() -> int:
             print(figure_path)
         return 0
 
-    datasets = [int(args.dataset_id)]
+    # End-to-end fresh run. A nonce and OS-generated seeds ensure that no prior
+    # result group or model initialization is reused across invocations.
+    datasets = [int(value) for value in args.dataset_ids]
     device = torch.device(args.device)
     base = load_python_source(args.main)
+    run_nonce = secrets.token_hex(8)
     experiment_id = make_experiment_id(
         main_path=args.main,
         config=config,
         args=args,
         datasets=datasets,
         run_pairs=args.run_pairs,
+        run_nonce=run_nonce,
     )
+    run_results_dir = base_results_dir / f"run_{experiment_id}"
+    run_results_dir.mkdir(parents=True, exist_ok=False)
+    raw_path = run_results_dir / "rq4_raw_runs.csv"
+    node_path = run_results_dir / "rq4_node_layer_diagnostics.csv"
+    raw_frame = pd.DataFrame(columns=RAW_COLUMNS)
+    node_frame = pd.DataFrame(columns=NODE_DIAGNOSTIC_COLUMNS)
+    # After every dataset/split/seed run is complete, aggregate the measured
+    # rows and render the final paper figure to this shared location.
+    figure_output = args.figure_output or DEFAULT_FIGURE_OUTPUT
 
     config_payload = {
         "experiment_id": experiment_id,
+        "run_nonce": run_nonce,
         "script_version": SCRIPT_VERSION,
         "main": str(args.main.resolve()),
         "main_sha256": file_sha256(args.main),
         "core_config": asdict(config),
         "datasets": datasets,
         "run_pairs": [[split, seed] for split, seed in args.run_pairs],
+        "automatic_fresh_seeds": args.seed is None and args.seeds is None,
+        "runs_per_split": int(args.runs),
         "gate_modes": args.gate_modes,
         "corruption_types": args.corruption_types,
         "corruption_rates": args.corruption_rates,
@@ -3835,19 +4314,22 @@ def main() -> int:
         "oracle_chunk_size": args.oracle_chunk_size,
         "strict_filtered_wikipedia": args.strict_filtered_wikipedia,
         "save_node_diagnostics": args.save_node_diagnostics,
-        "figure_output": str(args.figure_output),
+        "figure_output": str(figure_output),
         "generate_figure": not args.no_figure,
+        "loads_saved_parameters": False,
     }
-    config_path = args.results_dir / f"config_{experiment_id}.json"
+    config_path = run_results_dir / f"config_{experiment_id}.json"
     config_path.write_text(json.dumps(config_payload, indent=2), encoding="utf-8")
 
     print(f"experiment_id={experiment_id}")
+    print(f"run_results_dir={run_results_dir}")
     print(f"device={device}")
-    print(f"dataset={DATASET_ID_TO_NAME[datasets[0]]} (id={datasets[0]})")
-    print(f"run_pairs={args.run_pairs}")
+    dataset_labels = [f"{DATASET_ID_TO_NAME[value]} (id={value})" for value in datasets]
+    print(f"datasets={dataset_labels}")
+    print(f"fresh_run_pairs={args.run_pairs}")
     print(f"gate_modes={args.gate_modes}")
     print(f"corruption_types={args.corruption_types}")
-    print("RQ4 trains one clean checkpoint per dataset/split/seed and freezes it for all controls.")
+    print("No saved model parameters are loaded; every model is initialized and trained from scratch.")
 
     for dataset_id in datasets:
         for split_index, seed in args.run_pairs:
@@ -3867,20 +4349,21 @@ def main() -> int:
             )
 
     try:
-        created = write_aggregate_csvs(raw_frame, experiment_id, args.results_dir)
+        created = write_aggregate_csvs(raw_frame, experiment_id, run_results_dir)
     except ValueError as error:
         print(f"[rq4/aggregate] {error}", file=sys.stderr)
         print(f"[rq4/aggregate] raw results remain available at {raw_path}", file=sys.stderr)
         return 1
+
     figure_path: Optional[Path] = None
     if not args.no_figure:
         figure_path = generate_rq4_png(
             accuracy_csv=created["accuracy"],
             diagnostics_csv=created["diagnostics"],
-            output_path=args.figure_output,
+            output_path=figure_output,
         )
 
-    print("Created:")
+    print("Created in one end-to-end execution:")
     print(f"  {raw_path}")
     if args.save_node_diagnostics:
         print(f"  {node_path}")
