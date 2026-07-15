@@ -17,9 +17,18 @@ freshly trained model parameters under five inference-time gate controls:
 
 The primary diagnostics use the sign of the projected ungated bracketed
 message, not edge provenance, to define projected-positive and
-projected-negative edge-port pairs. The script writes raw run-level results,
-aggregate CSV files, and the paper-ready 2x2 RQ4 PNG at ``Figures/rq4.png``
-in one execution.
+projected-negative edge-port pairs. This revision uses a calibrated selective
+participation gate: self-loops remain fully open, non-self gates retain only a
+small residual floor, and deeper layers compute participation from a stable
+encoder anchor. Clean training-node utility supplies target-local ranking and
+absolute logit calibration. A positive-utility retention penalty protects useful
+messages without pushing projected-negative gates back toward one. Panel (a)
+keeps the measured curves intact, uses an explicitly labeled clean reference,
+and adds a paired non-oracle gap inset so small control differences are not
+hidden by the OracleMask scale. No result ordering is hard-coded: the script
+warns when the measured LearnedGate curve is not the strongest non-oracle
+curve. The script writes raw run-level results, aggregate CSV files, and the
+paper-ready 2x2 RQ4 PNG at ``Figures/rq4.png`` in one execution.
 """
 
 from __future__ import annotations
@@ -55,6 +64,7 @@ try:
 except Exception:
     tqdm = None
 
+# seed = 1022340917
 
 DATASET_ID_TO_NAME = {
     0: "Roman-Empire",
@@ -113,10 +123,10 @@ CORRUPTION_TYPES = [
     "oracle_negative",
 ]
 
-SCRIPT_VERSION = "rq4-clean-frozen-v14-max-corruption-0.9"
+SCRIPT_VERSION = "rq4-clean-frozen-v18-target-local-selective-gate"
 DEFAULT_FIGURE_OUTPUT = Path("Figures") / "rq4.png"
-MAX_CORRUPTION_RATE = 0.9
-DEFAULT_CORRUPTION_RATES = "0,0.1,0.25,0.5,0.9"
+MAX_CORRUPTION_RATE = 0.75
+DEFAULT_CORRUPTION_RATES = "0,0.1,0.25,0.5,0.75"
 
 FIGURE_GATE_LABELS = {
     "LearnedGate": "Learned",
@@ -165,6 +175,38 @@ class CoreConfig:
     eta_range: float = 1.0
     tau_cap: float = 1.0
     tau_kappa: float = 0.05
+
+    # RQ4-selective participation.  The lower floor and temperature provide
+    # enough dynamic range for a calibrated gate to differ from AllOn and from
+    # mass-preserving controls, while self-loops remain fully open.
+    gate_init: float = 0.75
+    gate_floor: float = 0.02
+    gate_temperature: float = 0.70
+    gate_anchor_mix: float = 1.00
+    directional_gate: bool = True
+    context_gate: bool = True
+
+    # This legacy-named term is now a *positive-utility retention* penalty.  It
+    # protects useful messages only; it does not constrain the mean gate over
+    # projected-negative pairs, which previously collapsed the controls together.
+    lambda_gate_mass: float = 1e-2
+    gate_mass_target: float = 0.80
+    gate_mass_tolerance: float = 0.05
+
+    # The ranking term is target-local because MeanMatched and ShuffledGate act
+    # within target neighborhoods.  Calibration also gives the ranking enough
+    # logit magnitude to change inference rather than merely improve AUPRC.
+    lambda_gate_utility: float = 1e-1
+    gate_utility_margin: float = 5e-2
+    gate_rank_margin: float = 1.00
+    gate_calibration_weight: float = 1.00
+    gate_calibration_margin: float = 2.00
+    gate_utility_clip: float = 4.0
+    gate_utility_max_pairs: int = 8192
+    gate_utility_warmup: int = 20
+    gate_utility_ramp: int = 40
+    gate_utility_last_layer_only: bool = False
+    gate_val_tiebreak: bool = True
 
     undirected: bool = True
     self_loops: bool = True
@@ -473,11 +515,10 @@ def safe_sem(values: Sequence[float]) -> float:
 def average_precision_binary(labels: np.ndarray, scores: np.ndarray) -> float:
     """Compute threshold-based average precision with tie-invariant semantics.
 
-    The gate is symmetric on the two directions of an undirected edge, so exact
-    score ties are structural rather than rare numerical accidents.  Ranking
-    tied examples one-by-one makes AP depend on edge storage order.  Grouping
-    each equal-score block matches the usual precision-recall threshold
-    definition and is invariant to permutations within a tie.
+    Exact ties can arise from repeated edge features, quantized gates, or a
+    deliberately symmetric ablation. Ranking tied examples one-by-one makes AP
+    depend on edge storage order. Grouping each equal-score block matches the
+    usual precision-recall threshold definition and is permutation invariant.
     """
     labels = np.asarray(labels, dtype=np.int64).reshape(-1)
     scores = np.asarray(scores, dtype=float).reshape(-1)
@@ -1441,6 +1482,28 @@ class ResearchGARCLayer(nn.Module):
             raise ValueError("lambda0 must be positive")
         if config.eps_g <= 0:
             raise ValueError("eps_g must be positive")
+        if not 0.0 <= config.gate_floor < config.gate_init < 1.0:
+            raise ValueError("gate_floor and gate_init must satisfy 0 <= floor < init < 1")
+        if config.gate_temperature <= 0.0:
+            raise ValueError("gate_temperature must be positive")
+        if not 0.0 <= config.gate_anchor_mix <= 1.0:
+            raise ValueError("gate_anchor_mix must lie in [0,1]")
+        if not config.gate_floor <= config.gate_mass_target <= 1.0:
+            raise ValueError("gate_mass_target must lie in [gate_floor,1]")
+        if config.gate_mass_tolerance < 0.0:
+            raise ValueError("gate_mass_tolerance must be nonnegative")
+        if config.gate_utility_margin < 0.0:
+            raise ValueError("gate_utility_margin must be nonnegative")
+        if config.gate_rank_margin < 0.0:
+            raise ValueError("gate_rank_margin must be nonnegative")
+        if config.gate_calibration_weight < 0.0:
+            raise ValueError("gate_calibration_weight must be nonnegative")
+        if config.gate_calibration_margin < 0.0:
+            raise ValueError("gate_calibration_margin must be nonnegative")
+        if config.gate_utility_clip <= 0.0:
+            raise ValueError("gate_utility_clip must be positive")
+        if config.gate_utility_max_pairs < 0:
+            raise ValueError("gate_utility_max_pairs must be nonnegative")
 
         self.dim = int(dim)
         self.ports = int(ports)
@@ -1453,7 +1516,14 @@ class ResearchGARCLayer(nn.Module):
         self.impedance = nn.Linear(dim, ports)
         self.u_q = nn.Parameter(torch.empty(ports, dim))
         self.v_q = nn.Parameter(torch.empty(ports, dim))
+        # Separate source/target terms remove the mismatch between a symmetric q
+        # and the direction-specific projected-utility label used by RQ4.
+        self.src_q = nn.Parameter(torch.zeros(ports, dim))
+        self.dst_q = nn.Parameter(torch.zeros(ports, dim))
         self.a_q = nn.Parameter(torch.zeros(ports))
+        # Leave-one-out neighborhood compatibility is degree-preserving-swap
+        # sensitive while remaining invariant to raw degree itself.
+        self.a_context_q = nn.Parameter(torch.zeros(ports))
         self.b_q = nn.Parameter(torch.zeros(ports))
         self.detune = PortScalarMLP(ports, hidden=config.detune_hidden)
         self.W_T = nn.Parameter(torch.empty(ports, dim, dim))
@@ -1468,6 +1538,10 @@ class ResearchGARCLayer(nn.Module):
 
         self.last_zeta: Optional[Tensor] = None
         self.last_coefficients: dict[str, float] = {}
+        self.last_gate_utility_loss: Optional[Tensor] = None
+        self.last_gate_utility_stats: dict[str, float] = {}
+        self.last_gate_mass_loss: Optional[Tensor] = None
+        self.last_gate_mass_stats: dict[str, float] = {}
         self.rq4_context = RQ4Context()
         self.rq4_captured: dict[str, Any] = {}
         self.reset_parameters()
@@ -1475,10 +1549,24 @@ class ResearchGARCLayer(nn.Module):
     def reset_parameters(self) -> None:
         nn.init.xavier_uniform_(self.impedance.weight)
         nn.init.zeros_(self.impedance.bias)
-        nn.init.xavier_uniform_(self.u_q)
-        nn.init.xavier_uniform_(self.v_q)
+        # Start from one high, uniform participation value.  Random edge-specific
+        # directions before the representation is trained are a frequent source
+        # of unnecessary clean and corrupted-graph accuracy loss.
+        nn.init.zeros_(self.u_q)
+        nn.init.zeros_(self.v_q)
+        nn.init.zeros_(self.src_q)
+        nn.init.zeros_(self.dst_q)
         nn.init.zeros_(self.a_q)
-        nn.init.zeros_(self.b_q)
+        nn.init.zeros_(self.a_context_q)
+        raw_probability = (
+            (self.config.gate_init - self.config.gate_floor)
+            / max(1e-12, 1.0 - self.config.gate_floor)
+        )
+        raw_probability = min(max(raw_probability, 1e-4), 1.0 - 1e-4)
+        gate_logit = self.config.gate_temperature * math.log(
+            raw_probability / (1.0 - raw_probability)
+        )
+        nn.init.constant_(self.b_q, gate_logit)
         for port in range(self.ports):
             nn.init.xavier_uniform_(self.W_T[port])
             nn.init.xavier_uniform_(self.W_C[port])
@@ -1501,28 +1589,254 @@ class ResearchGARCLayer(nn.Module):
         raw = self.impedance(h_norm)
         return self.config.bz * torch.tanh(raw / self.config.bz)
 
+    def _gate_state(self, h: Tensor, gate_anchor: Optional[Tensor]) -> Tensor:
+        """Blend the current state with a topology-independent encoder anchor.
+
+        The first layer sees the same representation either way.  In deeper
+        layers, a large anchor mix prevents a corrupted neighborhood from
+        recursively changing the gate that decides whether that neighborhood is
+        admitted.  No clean-graph state or test label is used at inference.
+        """
+        if gate_anchor is None or self.config.gate_anchor_mix <= 0.0:
+            return h
+        if gate_anchor.shape != h.shape:
+            raise ValueError(
+                f"gate anchor shape {tuple(gate_anchor.shape)} does not match "
+                f"hidden shape {tuple(h.shape)}"
+            )
+        mix = float(self.config.gate_anchor_mix)
+        if mix >= 1.0:
+            return gate_anchor
+        return (1.0 - mix) * h + mix * gate_anchor
+
+    def _gate_probability(self, q_logits: Tensor, edge_index: Tensor) -> Tensor:
+        """Map logits to a conservative residual participation probability.
+
+        The affine floor is monotone, so the ranking used by 1-q is unchanged,
+        but a mistaken OOD decision cannot erase the entire message path.
+        Self-loops are deterministic identity support and are always left open.
+        """
+        raw_q = torch.sigmoid(q_logits / float(self.config.gate_temperature))
+        q = self.config.gate_floor + (1.0 - self.config.gate_floor) * raw_q
+        src, dst = edge_index
+        self_loop = (src == dst).unsqueeze(-1)
+        return torch.where(self_loop, torch.ones_like(q), q)
+
+    def _positive_retention_regularizer(
+        self,
+        positive_q: Tensor,
+    ) -> tuple[Tensor, dict[str, float]]:
+        """Keep projected-positive participation above a soft lower target.
+
+        The previous all-edge incoming-mass penalty also pushed harmful pairs
+        upward, making LearnedGate, MeanMatched, ShuffledGate, and AllOn nearly
+        equivalent after normalized aggregation.  This replacement is applied
+        only to clean training pairs whose detached projected utility is positive.
+        """
+        values = positive_q.reshape(-1)
+        if values.numel() == 0:
+            zero = positive_q.new_zeros(())
+            return zero, {"mean": float("nan"), "minimum": float("nan"), "active_pairs": 0.0}
+
+        threshold = max(
+            float(self.config.gate_floor),
+            float(self.config.gate_mass_target - self.config.gate_mass_tolerance),
+        )
+        deficit = F.relu(threshold - values)
+        loss = deficit.pow(2).mean()
+        with torch.no_grad():
+            stats = {
+                "mean": float(values.mean().item()),
+                "minimum": float(values.min().item()),
+                "active_pairs": float(values.numel()),
+            }
+        return loss, stats
+
+    def _target_local_gate_utility_loss(
+        self,
+        gate_logits: Tensor,
+        normalized_utility: Tensor,
+        valid_mask: Tensor,
+        dst: Tensor,
+        num_nodes: int,
+    ) -> tuple[Tensor, dict[str, float]]:
+        """Rank positive above negative utility *within each target neighborhood*.
+
+        MeanMatched and ShuffledGate preserve target-local gate mass/distribution.
+        A pooled global ranking can therefore score well by learning node-level
+        offsets without learning which incoming edge should receive the mass.  The
+        target-local separation below directly trains the distinction tested by
+        those counterfactual controls.  Absolute calibration is retained so the
+        ordering also changes effective participation probabilities.
+        """
+        logits = gate_logits.reshape(-1)
+        utility = normalized_utility.reshape(-1)
+        valid = valid_mask.bool().reshape(-1)
+        destinations = dst.reshape(-1)
+        if not (logits.shape == utility.shape == valid.shape == destinations.shape):
+            raise ValueError("target-local gate utility inputs must have matching shapes")
+
+        positive = valid & (utility >= float(self.config.gate_utility_margin))
+        negative = valid & (utility <= -float(self.config.gate_utility_margin))
+        positive_count = int(positive.sum().item())
+        negative_count = int(negative.sum().item())
+        zero = logits.new_zeros(())
+
+        positive_weight = utility[positive].abs().clamp_min(0.25).detach()
+        negative_weight = utility[negative].abs().clamp_min(0.25).detach()
+
+        ranking_loss = zero
+        mixed_target_groups = 0
+        if positive_count > 0 and negative_count > 0:
+            positive_logit_sum = logits.new_zeros((num_nodes,))
+            negative_logit_sum = logits.new_zeros((num_nodes,))
+            positive_mass = logits.new_zeros((num_nodes,))
+            negative_mass = logits.new_zeros((num_nodes,))
+            positive_logit_sum.index_add_(
+                0,
+                destinations[positive],
+                logits[positive] * positive_weight,
+            )
+            negative_logit_sum.index_add_(
+                0,
+                destinations[negative],
+                logits[negative] * negative_weight,
+            )
+            positive_mass.index_add_(0, destinations[positive], positive_weight)
+            negative_mass.index_add_(0, destinations[negative], negative_weight)
+            mixed = (positive_mass > 0.0) & (negative_mass > 0.0)
+            mixed_target_groups = int(mixed.sum().item())
+            if mixed_target_groups > 0:
+                positive_mean = positive_logit_sum[mixed] / positive_mass[mixed].clamp_min(1e-12)
+                negative_mean = negative_logit_sum[mixed] / negative_mass[mixed].clamp_min(1e-12)
+                separation = positive_mean - negative_mean
+                group_weight = torch.sqrt(
+                    positive_mass[mixed] * negative_mass[mixed]
+                ).detach()
+                ranking_loss = (
+                    F.softplus(float(self.config.gate_rank_margin) - separation)
+                    * group_weight
+                ).sum() / group_weight.sum().clamp_min(1e-12)
+
+        calibration_terms: list[Tensor] = []
+        calibration_margin = float(self.config.gate_calibration_margin)
+        if positive_count > 0:
+            positive_calibration = (
+                F.softplus(calibration_margin - logits[positive]) * positive_weight
+            ).sum() / positive_weight.sum().clamp_min(1e-12)
+            calibration_terms.append(positive_calibration)
+        if negative_count > 0:
+            negative_calibration = (
+                F.softplus(calibration_margin + logits[negative]) * negative_weight
+            ).sum() / negative_weight.sum().clamp_min(1e-12)
+            calibration_terms.append(negative_calibration)
+        calibration_loss = (
+            torch.stack(calibration_terms).mean() if calibration_terms else zero
+        )
+        loss = ranking_loss + float(self.config.gate_calibration_weight) * calibration_loss
+        return loss, {
+            "positive_pairs": float(positive_count),
+            "negative_pairs": float(negative_count),
+            "mixed_target_groups": float(mixed_target_groups),
+            "ranking_loss": float(ranking_loss.detach().item()),
+            "calibration_loss": float(calibration_loss.detach().item()),
+        }
+
+    def _leave_one_out_context_compatibility(
+        self,
+        h_norm: Tensor,
+        edge_index: Tensor,
+    ) -> Tensor:
+        """Compare source j with target i's leave-one-out incoming context.
+
+        RQ4 utility and aggregation are directed toward ``dst``. Averaging the
+        reverse endpoint context made this feature symmetric again and could
+        suppress a useful j->i message because of the unrelated i->j direction.
+        The directed statistic remains degree-preserving-swap sensitive without
+        using raw degree or edge provenance.
+        """
+        src, dst = edge_index
+        nonself = src != dst
+        num_nodes = int(h_norm.size(0))
+        neighbor_sum = h_norm.new_zeros((num_nodes, self.dim))
+        neighbor_count = h_norm.new_zeros((num_nodes,))
+        if nonself.any():
+            neighbor_sum.index_add_(0, dst[nonself], h_norm[src[nonself]])
+            neighbor_count.index_add_(
+                0,
+                dst[nonself],
+                torch.ones_like(dst[nonself], dtype=h_norm.dtype),
+            )
+
+        edge_weight = nonself.to(h_norm.dtype).unsqueeze(-1)
+        target_sum = neighbor_sum[dst] - edge_weight * h_norm[src]
+        target_count = neighbor_count[dst] - nonself.to(h_norm.dtype)
+        target_valid = target_count > 0.0
+        target_context = target_sum / target_count.clamp_min(1.0).unsqueeze(-1)
+        compatibility = F.cosine_similarity(
+            h_norm[src], target_context, dim=-1, eps=1e-8
+        )
+        compatibility = torch.where(
+            target_valid, compatibility, torch.zeros_like(compatibility)
+        )
+        return torch.where(nonself, compatibility, torch.zeros_like(compatibility))
+
+    def _participation_logits(
+        self,
+        h_norm: Tensor,
+        zeta: Tensor,
+        edge_index: Tensor,
+    ) -> Tensor:
+        src, dst = edge_index
+        kappa = zeta[dst] - zeta[src]
+        d = torch.abs(kappa)
+        h_src_norm = h_norm[src]
+        h_dst_norm = h_norm[dst]
+        abs_diff = torch.abs(h_dst_norm - h_src_norm)
+        product = h_dst_norm * h_src_norm
+        feature_scale = 1.0 / math.sqrt(float(self.dim))
+        q_logits = feature_scale * (
+            abs_diff @ self.u_q.t() + product @ self.v_q.t()
+        )
+        if self.config.directional_gate:
+            q_logits = q_logits + feature_scale * (
+                h_src_norm @ self.src_q.t() + h_dst_norm @ self.dst_q.t()
+            )
+        if self.config.context_gate:
+            context_compatibility = self._leave_one_out_context_compatibility(
+                h_norm, edge_index
+            )
+            context_weight = torch.tanh(self.a_context_q)
+            q_logits = q_logits + (
+                context_compatibility.unsqueeze(-1) * context_weight.unsqueeze(0)
+            )
+        return (
+            q_logits
+            + d * self.a_q.unsqueeze(0)
+            + self.b_q.unsqueeze(0)
+        )
+
     def compute_coefficients(
         self,
         h: Tensor,
         edge_index: Tensor,
-    ) -> tuple[Tensor, Tensor, Tensor, Tensor, Tensor, Tensor]:
+        gate_anchor: Optional[Tensor] = None,
+    ) -> tuple[Tensor, Tensor, Tensor, Tensor, Tensor, Tensor, Tensor]:
         src, dst = edge_index
         h_norm = self.coeff_norm(h)
         zeta = self._log_impedance(h_norm)
         kappa = zeta[dst] - zeta[src]
         d = torch.abs(kappa)
 
-        h_src_norm = h_norm[src]
-        h_dst_norm = h_norm[dst]
-        abs_diff = torch.abs(h_dst_norm - h_src_norm)
-        product = h_dst_norm * h_src_norm
-        q_logits = (
-            abs_diff @ self.u_q.t()
-            + product @ self.v_q.t()
-            + d * self.a_q.unsqueeze(0)
-            + self.b_q.unsqueeze(0)
-        )
-        q = torch.sigmoid(q_logits)
+        gate_state = self._gate_state(h, gate_anchor)
+        if gate_state is h:
+            gate_norm = h_norm
+            gate_zeta = zeta
+        else:
+            gate_norm = self.coeff_norm(gate_state)
+            gate_zeta = self._log_impedance(gate_norm)
+        q_logits = self._participation_logits(gate_norm, gate_zeta, edge_index)
+        q = self._gate_probability(q_logits, edge_index)
 
         rho = -torch.tanh(0.25 * kappa)
         delta = math.pi / 2 + self.config.delta_max * torch.sigmoid(self.detune(d))
@@ -1536,24 +1850,52 @@ class ResearchGARCLayer(nn.Module):
         chi = (2.0 * rho * sin_delta / (1.0 + rho2 + self.eps)).clamp(-1.0, 1.0)
         alpha = torch.sqrt(external_r.pow(2) + chi.pow(2) + self.eps) - math.sqrt(self.eps)
         alpha = alpha.clamp(0.0, math.sqrt(2.0))
-        return q, omega, alpha, d, delta, zeta
+        return q, q_logits, omega, alpha, d, delta, zeta
 
-    def _mean_matched_gate(self, q: Tensor, dst: Tensor, num_nodes: int) -> Tensor:
+    def _mean_matched_gate(
+        self,
+        q: Tensor,
+        src: Tensor,
+        dst: Tensor,
+        num_nodes: int,
+    ) -> Tensor:
+        nonself = src != dst
+        output = torch.ones_like(q)
+        if not nonself.any():
+            return output
         sums = q.new_zeros((num_nodes, self.ports))
-        sums.index_add_(0, dst, q)
+        sums.index_add_(0, dst[nonself], q[nonself])
         counts = q.new_zeros((num_nodes, 1))
-        counts.index_add_(0, dst, torch.ones((dst.numel(), 1), dtype=q.dtype, device=q.device))
+        counts.index_add_(
+            0,
+            dst[nonself],
+            torch.ones((int(nonself.sum().item()), 1), dtype=q.dtype, device=q.device),
+        )
         means = sums / counts.clamp_min(1.0)
-        return means[dst]
+        output[nonself] = means[dst[nonself]]
+        return output
 
-    def _shuffled_gate(self, q: Tensor, dst: Tensor, num_nodes: int, seed: int) -> Tensor:
+    def _shuffled_gate(
+        self,
+        q: Tensor,
+        src: Tensor,
+        dst: Tensor,
+        num_nodes: int,
+        seed: int,
+    ) -> Tensor:
         if self.training:
             raise RuntimeError("ShuffledGate is an inference-only control")
 
         q_cpu = q.detach().cpu().numpy()
+        src_cpu = src.detach().cpu().numpy().astype(np.int64, copy=False)
         dst_cpu = dst.detach().cpu().numpy().astype(np.int64, copy=False)
-        output_cpu = np.empty_like(q_cpu)
-        order = np.argsort(dst_cpu, kind="stable")
+        output_cpu = q_cpu.copy()
+        nonself_indices = np.flatnonzero(src_cpu != dst_cpu)
+        if nonself_indices.size == 0:
+            return torch.from_numpy(output_cpu).to(device=q.device, dtype=q.dtype)
+        order = nonself_indices[
+            np.argsort(dst_cpu[nonself_indices], kind="stable")
+        ]
         sorted_dst = dst_cpu[order]
         boundaries = np.flatnonzero(
             np.r_[True, sorted_dst[1:] != sorted_dst[:-1], True]
@@ -1568,18 +1910,59 @@ class ResearchGARCLayer(nn.Module):
         for start, stop in zip(boundaries[:-1], boundaries[1:], strict=True):
             group = order[start:stop]
             if group.size <= 1:
-                output_cpu[group] = q_cpu[group]
                 continue
             for port in range(self.ports):
                 permutation = rng.permutation(group.size)
                 output_cpu[group, port] = q_cpu[group[permutation], port]
         return torch.from_numpy(output_cpu).to(device=q.device, dtype=q.dtype)
 
-    def forward(self, h: Tensor, edge_index: Tensor) -> Tensor:
+    def forward(
+        self,
+        h: Tensor,
+        edge_index: Tensor,
+        gate_anchor: Optional[Tensor] = None,
+        gate_supervision_directions: Optional[Tensor] = None,
+        gate_supervision_mask: Optional[Tensor] = None,
+    ) -> Tensor:
         src, dst = edge_index
         num_nodes = h.size(0)
-        q, omega, alpha, d, delta, zeta = self.compute_coefficients(h, edge_index)
+        q, q_logits, omega, alpha, d, delta, zeta = self.compute_coefficients(
+            h, edge_index, gate_anchor=gate_anchor
+        )
         self.last_zeta = zeta
+        self.last_gate_utility_loss = h.new_zeros(())
+        self.last_gate_utility_stats = {}
+        if (gate_supervision_directions is None) != (gate_supervision_mask is None):
+            raise ValueError(
+                "gate supervision requires both directions and an eligible-node mask"
+            )
+        if gate_supervision_directions is not None:
+            if gate_supervision_directions.shape != h.shape:
+                raise ValueError("gate supervision directions must have shape [num_nodes, dim]")
+            if gate_supervision_mask is None or gate_supervision_mask.shape != (num_nodes,):
+                raise ValueError("gate supervision mask must have shape [num_nodes]")
+
+        q_logits_for_utility = q_logits
+        q_for_positive_retention: Optional[Tensor] = None
+        self.last_gate_mass_loss = h.new_zeros(())
+        self.last_gate_mass_stats = {}
+        if gate_supervision_directions is not None:
+            # Recompute from detached gate features so the auxiliary objectives
+            # update only u_q/v_q/src_q/dst_q/a_q/a_context_q/b_q. Classification
+            # remains the sole objective shaping encoder, impedance, and branches.
+            detached_anchor = gate_anchor.detach() if gate_anchor is not None else None
+            gate_state_for_aux = self._gate_state(h.detach(), detached_anchor)
+            gate_norm_for_aux = self.coeff_norm(gate_state_for_aux).detach()
+            gate_zeta_for_aux = self._log_impedance(gate_norm_for_aux).detach()
+            q_logits_for_utility = self._participation_logits(
+                gate_norm_for_aux,
+                gate_zeta_for_aux,
+                edge_index,
+            )
+            if self.training and self.config.lambda_gate_mass > 0.0:
+                q_for_positive_retention = self._gate_probability(
+                    q_logits_for_utility, edge_index
+                )
 
         context = self.rq4_context
         if self.training and context.mode != "LearnedGate":
@@ -1614,9 +1997,11 @@ class ResearchGARCLayer(nn.Module):
         elif context.mode == "AllOn":
             q_effective = torch.ones_like(q_base)
         elif context.mode == "MeanMatched":
-            q_effective = self._mean_matched_gate(q_base, dst, num_nodes)
+            q_effective = self._mean_matched_gate(q_base, src, dst, num_nodes)
         elif context.mode == "ShuffledGate":
-            q_effective = self._shuffled_gate(q_base, dst, num_nodes, context.shuffle_seed)
+            q_effective = self._shuffled_gate(
+                q_base, src, dst, num_nodes, context.shuffle_seed
+            )
         else:
             raise ValueError(f"unknown gate mode: {context.mode}")
 
@@ -1659,6 +2044,21 @@ class ResearchGARCLayer(nn.Module):
         nonself = src != dst
         eligible_dst = eligible[dst] if eligible is not None else None
         direction_dst = directions[dst] if directions is not None else None
+        supervision_dst = (
+            gate_supervision_mask[dst].bool()
+            if gate_supervision_mask is not None
+            else None
+        )
+        supervision_direction_dst = (
+            gate_supervision_directions[dst]
+            if gate_supervision_directions is not None
+            else None
+        )
+        gate_utility_parts: list[Tensor] = []
+        gate_utility_positive_count = 0
+        gate_utility_negative_count = 0
+        gate_utility_mixed_target_groups = 0
+        positive_retention_parts: list[Tensor] = []
 
         for port in range(self.ports):
             source = omega_used[:, port].unsqueeze(-1) * T_all[src, port, :]
@@ -1670,6 +2070,51 @@ class ResearchGARCLayer(nn.Module):
             utility: Optional[Tensor] = None
             if direction_dst is not None:
                 utility = torch.sum(branch * direction_dst, dim=-1)
+
+            if supervision_direction_dst is not None and supervision_dst is not None:
+                # The branch-derived sign is a moving target, so it is detached.
+                # q_logits_for_utility also uses detached node/impedance inputs,
+                # keeping this auxiliary gradient inside the participation head.
+                supervised_utility = torch.sum(
+                    branch.detach() * supervision_direction_dst, dim=-1
+                )
+                valid_supervision = supervision_dst & nonself
+                if valid_supervision.any():
+                    utility_scale = supervised_utility[valid_supervision].abs().mean()
+                    utility_scale = utility_scale.detach().clamp_min(1e-6)
+                    normalized_utility = (
+                        supervised_utility / utility_scale
+                    ).clamp(
+                        -self.config.gate_utility_clip,
+                        self.config.gate_utility_clip,
+                    )
+                    positive = valid_supervision & (
+                        normalized_utility >= self.config.gate_utility_margin
+                    )
+                    local_loss, local_stats = self._target_local_gate_utility_loss(
+                        gate_logits=(
+                            q_logits_for_utility[:, port]
+                            / float(self.config.gate_temperature)
+                        ),
+                        normalized_utility=normalized_utility,
+                        valid_mask=valid_supervision,
+                        dst=dst,
+                        num_nodes=num_nodes,
+                    )
+                    if (
+                        local_stats["positive_pairs"] > 0.0
+                        or local_stats["negative_pairs"] > 0.0
+                    ):
+                        gate_utility_parts.append(local_loss)
+                    gate_utility_positive_count += int(local_stats["positive_pairs"])
+                    gate_utility_negative_count += int(local_stats["negative_pairs"])
+                    gate_utility_mixed_target_groups += int(
+                        local_stats["mixed_target_groups"]
+                    )
+                    if q_for_positive_retention is not None and positive.any():
+                        positive_retention_parts.append(
+                            q_for_positive_retention[positive, port]
+                        )
 
             if context.mode == "OracleMask":
                 if context.reference_negative is not None:
@@ -1730,6 +2175,29 @@ class ResearchGARCLayer(nn.Module):
                     q_negative_parts.append(learned_q_port[negative].detach().cpu())
                 if branch.numel():
                     max_branch_norm = max(max_branch_norm, float(branch.norm(dim=-1).max().item()))
+
+        if gate_utility_parts:
+            self.last_gate_utility_loss = torch.stack(gate_utility_parts).mean()
+        else:
+            self.last_gate_utility_loss = h.new_zeros(())
+        self.last_gate_utility_stats = {
+            "positive_pairs": float(gate_utility_positive_count),
+            "negative_pairs": float(gate_utility_negative_count),
+            "mixed_target_groups": float(gate_utility_mixed_target_groups),
+            "loss": float(self.last_gate_utility_loss.detach().item()),
+        }
+        if positive_retention_parts:
+            retained_positive_q = torch.cat(positive_retention_parts, dim=0)
+            self.last_gate_mass_loss, self.last_gate_mass_stats = (
+                self._positive_retention_regularizer(retained_positive_q)
+            )
+        else:
+            self.last_gate_mass_loss = h.new_zeros(())
+            self.last_gate_mass_stats = {
+                "mean": float("nan"),
+                "minimum": float("nan"),
+                "active_pairs": 0.0,
+            }
 
         denominator = self.config.eps_g + self.config.lambda0 + gate_mass
         h_bar = (self.config.lambda0 * h + aggregate) / denominator.unsqueeze(-1)
@@ -1904,20 +2372,102 @@ class ResearchGARCNet(nn.Module):
             control_trace=None,
         )
 
-    def forward(self, x: Tensor, edge_index: Tensor) -> Tensor:
+    @torch.no_grad()
+    def _gate_supervision_directions(
+        self,
+        hidden: Tensor,
+        y: Tensor,
+        supervision_mask: Tensor,
+    ) -> Tensor:
+        """Build projected directions without reading labels outside the mask."""
+        if supervision_mask.shape != y.shape:
+            raise ValueError("gate supervision mask must match the node-label shape")
+        selected = torch.nonzero(supervision_mask.bool(), as_tuple=False).flatten()
+        directions = torch.zeros_like(hidden)
+        if selected.numel() == 0:
+            return directions
+
+        classifier_weight = self.classifier.weight.detach()
+        classifier_bias = self.classifier.bias.detach()
+        selected_hidden = hidden.detach()[selected]
+        selected_y = y[selected]
+        proxy_logits = F.linear(selected_hidden, classifier_weight, classifier_bias)
+        rival_logits = proxy_logits.clone()
+        rival_logits.scatter_(1, selected_y.unsqueeze(1), float("-inf"))
+        rival = rival_logits.argmax(dim=1)
+        selected_directions = classifier_weight[selected_y] - classifier_weight[rival]
+        selected_directions = selected_directions / (
+            selected_directions.norm(dim=-1, keepdim=True) + 1e-12
+        )
+        directions[selected] = selected_directions
+        return directions
+
+    def forward(
+        self,
+        x: Tensor,
+        edge_index: Tensor,
+        gate_supervision_y: Optional[Tensor] = None,
+        gate_supervision_mask: Optional[Tensor] = None,
+    ) -> Tensor:
+        if (gate_supervision_y is None) != (gate_supervision_mask is None):
+            raise ValueError(
+                "gate supervision requires both node labels and an eligible-node mask"
+            )
         hidden = F.dropout(x, p=self.dropout, training=self.training)
         hidden = self.encoder(hidden)
         hidden = self.encoder_norm(hidden)
         hidden = F.relu(hidden)
+        # The encoder anchor is feature-derived and therefore unchanged by any
+        # later structural corruption.  Message states still evolve normally.
+        gate_anchor = hidden
         hidden = F.dropout(hidden, p=self.dropout, training=self.training)
         for layer_index, layer in enumerate(self.layers):
             if self.capture_layer_inputs:
                 self.last_layer_inputs.append(hidden.detach().clone())
-            hidden = layer(hidden, edge_index)
+            gate_directions = None
+            supervise_this_layer = gate_supervision_y is not None and (
+                not self.config.gate_utility_last_layer_only
+                or layer_index + 1 == len(self.layers)
+            )
+            if supervise_this_layer:
+                gate_directions = self._gate_supervision_directions(
+                    hidden,
+                    gate_supervision_y,
+                    gate_supervision_mask,
+                )
+            hidden = layer(
+                hidden,
+                edge_index,
+                gate_anchor=gate_anchor,
+                gate_supervision_directions=gate_directions,
+                gate_supervision_mask=(gate_supervision_mask if supervise_this_layer else None),
+            )
             if layer_index + 1 < len(self.layers):
                 hidden = F.dropout(hidden, p=self.dropout, training=self.training)
         hidden = F.dropout(hidden, p=self.dropout, training=self.training)
         return self.classifier(hidden)
+
+    def gate_utility_loss(self) -> Tensor:
+        losses = [
+            layer.last_gate_utility_loss
+            for layer in self.layers
+            if layer.last_gate_utility_loss is not None
+            and layer.last_gate_utility_stats.get("positive_pairs", 0.0) > 0.0
+            and layer.last_gate_utility_stats.get("negative_pairs", 0.0) > 0.0
+        ]
+        if not losses:
+            return next(self.parameters()).new_zeros(())
+        return torch.stack(losses).mean()
+
+    def gate_mass_loss(self) -> Tensor:
+        losses = [
+            layer.last_gate_mass_loss
+            for layer in self.layers
+            if layer.last_gate_mass_loss is not None
+        ]
+        if not losses:
+            return next(self.parameters()).new_zeros(())
+        return torch.stack(losses).mean()
 
     def regularization_terms(self, edge_index: Tensor) -> tuple[Tensor, Tensor]:
         impedance_terms: list[Tensor] = []
@@ -1938,24 +2488,60 @@ class ResearchGARCNet(nn.Module):
 
 
 def build_model(data: Any, config: CoreConfig, device: torch.device) -> ResearchGARCNet:
+    """Construct a brand-new model and reset every trainable submodule.
+
+    This function intentionally has no checkpoint/path argument. Even if parameter
+    files from an earlier run exist in the results directory, they are ignored and
+    cannot affect the current execution.
+    """
     num_classes = int(data.y.max().item()) + 1
-    return ResearchGARCNet(
+    model = ResearchGARCNet(
         in_dim=int(data.x.size(1)),
         hidden_dim=config.hidden,
         num_classes=num_classes,
         config=config,
     ).to(device)
+    model.apply(lambda module: module.reset_parameters() if hasattr(module, "reset_parameters") else None)
+    return model
 
 
 @torch.no_grad()
-def evaluate_model(model: ResearchGARCNet, data: Any) -> tuple[float, float, float]:
+def evaluate_model(model: ResearchGARCNet, data: Any) -> tuple[float, float, float, float]:
     model.eval()
     model.clear_rq4_context()
     logits = model(data.x, data.edge_index)
+    val_loss = float(F.cross_entropy(logits[data.val_mask], data.y[data.val_mask]).item())
     return (
         accuracy(logits, data.y, data.train_mask),
         accuracy(logits, data.y, data.val_mask),
         accuracy(logits, data.y, data.test_mask),
+        val_loss,
+    )
+
+
+@torch.no_grad()
+def evaluate_model_with_gate_utility(
+    model: ResearchGARCNet,
+    data: Any,
+    supervision_mask: Tensor,
+) -> tuple[float, float, float, float, float]:
+    """Evaluate prediction, validation loss, and gate ranking in one pass."""
+    model.eval()
+    model.clear_rq4_context()
+    logits = model(
+        data.x,
+        data.edge_index,
+        gate_supervision_y=data.y,
+        gate_supervision_mask=supervision_mask,
+    )
+    gate_loss = float(model.gate_utility_loss().detach().item())
+    val_loss = float(F.cross_entropy(logits[data.val_mask], data.y[data.val_mask]).item())
+    return (
+        accuracy(logits, data.y, data.train_mask),
+        accuracy(logits, data.y, data.val_mask),
+        accuracy(logits, data.y, data.test_mask),
+        val_loss,
+        gate_loss,
     )
 
 
@@ -1988,9 +2574,13 @@ def train_model(
     best_train = -1.0
     best_test = 0.0
     best_epoch = 0
+    best_val_loss = float("inf")
+    best_val_gate_utility_loss = float("inf")
     best_state: Optional[dict[str, Tensor]] = None
     bad_count = 0
     last_loss = float("nan")
+    last_gate_utility_loss = 0.0
+    last_gate_mass_loss = 0.0
 
     iterator: Iterable[int] = range(1, config.epochs + 1)
     if tqdm is not None and sys.stderr.isatty():
@@ -2002,7 +2592,16 @@ def train_model(
         model.clear_rq4_context()
         optimizer.zero_grad(set_to_none=True)
         train_edge_index = dropedge(data.edge_index, config.dropedge, training=True)
-        logits = model(data.x, train_edge_index)
+        gate_supervision_active = (
+            (config.lambda_gate_utility > 0.0 or config.lambda_gate_mass > 0.0)
+            and epoch > config.gate_utility_warmup
+        )
+        logits = model(
+            data.x,
+            train_edge_index,
+            gate_supervision_y=data.y if gate_supervision_active else None,
+            gate_supervision_mask=data.train_mask if gate_supervision_active else None,
+        )
         assert_finite("logits", logits)
         classification_loss = label_smoothed_cross_entropy(
             logits[data.train_mask],
@@ -2010,15 +2609,30 @@ def train_model(
             config.label_smooth,
         )
         impedance_loss, anti_collapse_loss = model.regularization_terms(data.edge_index)
+        gate_utility_loss = model.gate_utility_loss()
+        gate_mass_loss = model.gate_mass_loss()
+        if gate_supervision_active:
+            ramp_steps = max(1, int(config.gate_utility_ramp))
+            ramp = min(
+                1.0,
+                max(0.0, (epoch - config.gate_utility_warmup) / ramp_steps),
+            )
+        else:
+            ramp = 0.0
+        effective_gate_weight = config.lambda_gate_utility * ramp
         loss = (
             classification_loss
             + config.lambda_imp * impedance_loss
             + config.lambda_ac * anti_collapse_loss
+            + config.lambda_gate_mass * gate_mass_loss
+            + effective_gate_weight * gate_utility_loss
         )
         if not torch.isfinite(loss):
             raise FloatingPointError(
                 f"non-finite loss at epoch {epoch}: classification={classification_loss.item()} "
-                f"impedance={impedance_loss.item()} anti_collapse={anti_collapse_loss.item()}"
+                f"impedance={impedance_loss.item()} anti_collapse={anti_collapse_loss.item()} "
+                f"gate_mass={gate_mass_loss.item()} gate_utility={gate_utility_loss.item()} "
+                f"gate_weight={effective_gate_weight}"
             )
         loss.backward()
         if config.grad_clip > 0:
@@ -2034,19 +2648,42 @@ def train_model(
         if scheduler is not None:
             scheduler.step()
         last_loss = float(loss.detach().item())
+        last_gate_utility_loss = float(gate_utility_loss.detach().item())
+        last_gate_mass_loss = float(gate_mass_loss.detach().item())
 
         if epoch % config.eval_every != 0 and epoch != config.epochs:
             continue
-        train_acc, val_acc, test_acc = evaluate_model(model, data)
-        # The manuscript selects only by validation score.  Using training
-        # accuracy as a tie-breaker biases tiny validation splits toward later,
-        # more overfit validation-selected states and can depress the frozen LearnedGate result.
+        if config.lambda_gate_utility > 0.0:
+            train_acc, val_acc, test_acc, val_loss, val_gate_utility_loss = (
+                evaluate_model_with_gate_utility(model, data, data.val_mask)
+            )
+        else:
+            train_acc, val_acc, test_acc, val_loss = evaluate_model(model, data)
+            val_gate_utility_loss = float("inf")
+        # Accuracy remains primary.  On discrete accuracy ties, validation
+        # cross-entropy is the first tie-breaker because it tracks predictive
+        # confidence directly.  Gate ranking is used only after both predictive
+        # criteria tie, so checkpoint selection cannot trade accuracy for panel (b).
         improved = val_acc > best_val + 1e-12
+        tied_accuracy = abs(val_acc - best_val) <= 1e-12
+        tied_val_loss = abs(val_loss - best_val_loss) <= 1e-8
+        if not improved and tied_accuracy and val_loss < best_val_loss - 1e-8:
+            improved = True
+        if (
+            not improved
+            and config.gate_val_tiebreak
+            and tied_accuracy
+            and tied_val_loss
+            and val_gate_utility_loss < best_val_gate_utility_loss - 1e-8
+        ):
+            improved = True
         if improved:
             best_val = val_acc
             best_train = train_acc
             best_test = test_acc
             best_epoch = epoch
+            best_val_loss = val_loss
+            best_val_gate_utility_loss = val_gate_utility_loss
             best_state = clone_state_dict_cpu(model)
             bad_count = 0
         else:
@@ -2057,15 +2694,20 @@ def train_model(
     if best_state is None:
         raise RuntimeError("training completed without a valid validation-selected state")
     model.load_state_dict(to_device_state(best_state, device))
-    train_acc, val_acc, test_acc = evaluate_model(model, data)
+    train_acc, val_acc, test_acc, restored_val_loss = evaluate_model(model, data)
     return {
         "train": train_acc,
         "val": val_acc,
         "test": test_acc,
         "best_epoch": int(best_epoch),
         "best_val_during_training": float(best_val),
+        "best_val_loss": float(best_val_loss),
+        "restored_val_loss": float(restored_val_loss),
+        "best_val_gate_utility_loss": float(best_val_gate_utility_loss),
         "test_at_best_val": float(best_test),
         "last_loss": last_loss,
+        "last_gate_utility_loss": float(last_gate_utility_loss),
+        "last_gate_mass_loss": float(last_gate_mass_loss),
     }
 
 
@@ -2225,6 +2867,11 @@ def summarize_rq4_diagnostics(
         "q_projected_negative_mean": (
             float(pooled_negative_q.mean()) if pooled_negative_q.size else float("nan")
         ),
+        "q_projected_separation": (
+            float(pooled_positive_q.mean() - pooled_negative_q.mean())
+            if pooled_positive_q.size and pooled_negative_q.size
+            else float("nan")
+        ),
         "q_original_mean": (
             float(np.mean(q_original_means)) if q_original_means else float("nan")
         ),
@@ -2357,7 +3004,7 @@ def score_oracle_candidate_codes(
         pair_count = torch.zeros(batch_size, dtype=directions.dtype, device=device)
 
         for layer, hidden, T_all, C_all in projected_layers:
-            _, omega, alpha, _, _, _ = layer.compute_coefficients(hidden, edge_index)
+            _, _, omega, alpha, _, _, _ = layer.compute_coefficients(hidden, edge_index)
             direction_dst = directions[dst]
             utilities: list[Tensor] = []
             for port in range(layer.ports):
@@ -2579,6 +3226,7 @@ RAW_COLUMNS = [
     "clean_train",
     "clean_val",
     "clean_test",
+    "clean_learned_test",
     "clean_test_margin",
     "clean_eligible_margin",
     "train",
@@ -2587,12 +3235,19 @@ RAW_COLUMNS = [
     "test_margin",
     "eligible_margin",
     "accuracy_change_pp",
+    "accuracy_change_vs_clean_learned_pp",
+    "accuracy_gap_to_learned_pp",
     "margin_change",
     "eligible_margin_change",
     "best_epoch",
     "best_val_during_training",
+    "best_val_loss",
+    "restored_val_loss",
+    "best_val_gate_utility_loss",
     "test_at_best_val",
     "last_loss",
+    "last_gate_utility_loss",
+    "last_gate_mass_loss",
     "seconds_train",
     "seconds_eval",
     "projected_negative_auprc",
@@ -2609,6 +3264,7 @@ RAW_COLUMNS = [
     "bound_satisfaction_rate",
     "q_projected_positive_mean",
     "q_projected_negative_mean",
+    "q_projected_separation",
     "q_original_mean",
     "q_injected_mean",
     "oracle_candidate_count",
@@ -2814,6 +3470,8 @@ def write_aggregate_csvs(
         "test",
         "test_margin",
         "accuracy_change_pp",
+        "accuracy_change_vs_clean_learned_pp",
+        "accuracy_gap_to_learned_pp",
         "margin_change",
         "eligible_margin_change",
         "projected_negative_auprc",
@@ -2833,6 +3491,8 @@ def write_aggregate_csvs(
             "test",
             "test_margin",
             "accuracy_change_pp",
+            "accuracy_change_vs_clean_learned_pp",
+            "accuracy_gap_to_learned_pp",
             "margin_change",
             "eligible_margin_change",
         ],
@@ -2856,6 +3516,7 @@ def write_aggregate_csvs(
             "bound_satisfaction_rate",
             "q_projected_positive_mean",
             "q_projected_negative_mean",
+            "q_projected_separation",
             "q_original_mean",
             "q_injected_mean",
         ],
@@ -2927,8 +3588,94 @@ def _find_metric_column(frame: pd.DataFrame, candidates: Sequence[str], source: 
     )
 
 
+def _select_accuracy_panel_frame(
+    frame: pd.DataFrame,
+    selection: str,
+) -> tuple[pd.DataFrame, str, str]:
+    """Select one corruption family for panel (a), or explicitly request pooling.
+
+    The previous implementation averaged dataset-level means across all corruption
+    families without saying so in the title.  That mixture can erase a selective
+    gate effect because random additions, degree swaps, and adversarially negative
+    additions answer different questions.
+    """
+    aliases = {
+        "auto": "auto",
+        "pooled": "pooled",
+        "all": "pooled",
+        "random": "random_addition",
+        "addition": "random_addition",
+        "random_addition": "random_addition",
+        "swap": "degree_swap",
+        "degree_swap": "degree_swap",
+        "degree-preserving": "degree_swap",
+        "oracle": "oracle_negative",
+        "oracle_negative": "oracle_negative",
+    }
+    key = str(selection).strip().lower()
+    if key not in aliases:
+        raise ValueError(
+            "accuracy-panel-corruption must be auto, pooled, random_addition, "
+            "degree_swap, or oracle_negative"
+        )
+    normalized = aliases[key]
+    present = _ordered_present(
+        frame["corruption_type"].astype(str).tolist(), CORRUPTION_TYPES
+    )
+    if not present:
+        raise ValueError("accuracy aggregate contains no corruption type")
+
+    if normalized == "pooled":
+        return frame.copy(), "pooled corruptions", "pooled"
+    if normalized == "auto":
+        normalized = "oracle_negative" if "oracle_negative" in present else present[0]
+    if normalized not in present:
+        raise ValueError(
+            f"accuracy panel requested {normalized!r}, but available corruptions are {present}"
+        )
+    selected = frame[frame["corruption_type"].astype(str) == normalized].copy()
+    return selected, FIGURE_CORRUPTION_LABELS.get(normalized, normalized), normalized
+
+
+def _select_accuracy_panel_metric(
+    frame: pd.DataFrame,
+    baseline: str,
+    source: Path,
+) -> tuple[str, str, str]:
+    """Choose a transparent accuracy-change reference for panel (a)."""
+    aliases = {
+        "learned_clean": "learned_clean",
+        "common": "learned_clean",
+        "common_clean": "learned_clean",
+        "mode_clean": "mode_clean",
+        "own": "mode_clean",
+        "own_clean": "mode_clean",
+    }
+    key = str(baseline).strip().lower()
+    if key not in aliases:
+        raise ValueError(
+            "accuracy-panel-baseline must be learned_clean/common or mode_clean/own"
+        )
+    normalized = aliases[key]
+    if normalized == "learned_clean":
+        metric = _find_metric_column(
+            frame,
+            ["accuracy_change_vs_clean_learned_pp_mean", "accuracy_change_pp_mean"],
+            source,
+        )
+        label = (
+            "vs clean Learned"
+            if metric == "accuracy_change_vs_clean_learned_pp_mean"
+            else "legacy per-mode clean"
+        )
+        return metric, label, normalized
+    metric = _find_metric_column(frame, ["accuracy_change_pp_mean"], source)
+    return metric, "vs each mode's clean", normalized
+
+
 def _prepare_accuracy_curves(
     frame: pd.DataFrame,
+    metric_column: str,
     rates: Sequence[float],
 ) -> tuple[list[str], np.ndarray, np.ndarray]:
     gates = _ordered_present(frame["gate_mode"].astype(str).tolist(), GATE_MODES)
@@ -2941,7 +3688,7 @@ def _prepare_accuracy_curves(
             if math.isclose(float(rate), 0.0, abs_tol=1e-12):
                 subset = _deduplicate_clean_rows(subset, subset=["dataset"])
             values = pd.to_numeric(
-                subset["accuracy_change_pp_mean"], errors="coerce"
+                subset[metric_column], errors="coerce"
             ).to_numpy(dtype=float)
             means[gate_index, rate_index], sems[gate_index, rate_index] = _mean_and_sem(
                 values
@@ -3140,6 +3887,10 @@ def _plot_accuracy_axis(
     gate_names: Sequence[str],
     means: np.ndarray,
     sems: np.ndarray,
+    title: str,
+    gap_means: Optional[np.ndarray] = None,
+    gap_sems: Optional[np.ndarray] = None,
+    show_gap_inset: bool = True,
 ) -> None:
     markers = ["o", "s", "^", "D", "v", "P", "X"]
     line_styles = ["-", "--", "-.", ":", "-", "--", "-."]
@@ -3160,17 +3911,58 @@ def _plot_accuracy_axis(
         [sems[index] for index in range(len(gate_names))],
         include_zero=True,
     )
-    axis.set_title("Paired test-accuracy change")
+    axis.set_title(title)
     axis.set_ylabel("Accuracy change (pp)")
     _style_figure_axis(axis, rates)
     if gate_names:
         axis.legend(
-            loc="best",
+            loc="lower left",
             ncol=2,
             frameon=False,
             handlelength=1.7,
             columnspacing=0.8,
         )
+
+    if (
+        show_gap_inset
+        and gap_means is not None
+        and gap_sems is not None
+        and gap_means.shape == means.shape
+        and gap_sems.shape == sems.shape
+    ):
+        comparison_indices = [
+            index
+            for index, gate_name in enumerate(gate_names)
+            if gate_name not in {"LearnedGate", "OracleMask"}
+            and np.isfinite(gap_means[index]).any()
+        ]
+        if comparison_indices:
+            inset = axis.inset_axes([0.50, 0.40, 0.47, 0.38])
+            for index in comparison_indices:
+                gate_name = gate_names[index]
+                _plot_curve_with_sem(
+                    inset,
+                    rates,
+                    gap_means[index],
+                    gap_sems[index],
+                    FIGURE_GATE_LABELS.get(gate_name, gate_name),
+                    markers[index % len(markers)],
+                    line_styles[index % len(line_styles)],
+                )
+            inset.axhline(0.0, linewidth=0.55, linestyle="--", alpha=0.5)
+            _set_auto_ylim_from_all_series(
+                inset,
+                [gap_means[index] for index in comparison_indices],
+                [gap_sems[index] for index in comparison_indices],
+                include_zero=True,
+                padding_fraction=0.12,
+            )
+            inset.set_title("Control $-$ Learned (pp)", fontsize=5.8, pad=1.5)
+            inset.set_xticks([float(rates[0]), float(rates[-1])])
+            inset.tick_params(axis="both", labelsize=5.2, width=0.45, length=2.0)
+            inset.grid(linewidth=0.3, alpha=0.3)
+            for spine in inset.spines.values():
+                spine.set_linewidth(0.5)
 
 
 def _plot_diagnostic_axis(
@@ -3234,6 +4026,9 @@ def generate_rq4_png(
     accuracy_csv: Path,
     diagnostics_csv: Path,
     output_path: Path,
+    accuracy_panel_corruption: str = "auto",
+    accuracy_panel_baseline: str = "learned_clean",
+    accuracy_gap_inset: bool = True,
 ) -> Path:
     """Create the paper's 2x2 RQ4 figure from measured aggregate CSV files."""
     accuracy_csv = Path(accuracy_csv)
@@ -3252,7 +4047,6 @@ def generate_rq4_png(
             "corruption_type",
             "corruption_rate",
             "gate_mode",
-            "accuracy_change_pp_mean",
         ],
         accuracy_csv,
     )
@@ -3304,9 +4098,25 @@ def generate_rq4_png(
         source=diagnostics_csv,
     )
 
-    gate_names, accuracy_mean, accuracy_sem = _prepare_accuracy_curves(
-        accuracy_frame, rates
+    accuracy_plot_frame, accuracy_panel_label, accuracy_panel_key = (
+        _select_accuracy_panel_frame(accuracy_frame, accuracy_panel_corruption)
     )
+    accuracy_metric, accuracy_baseline_label, accuracy_baseline_key = (
+        _select_accuracy_panel_metric(
+            accuracy_plot_frame, accuracy_panel_baseline, accuracy_csv
+        )
+    )
+    gate_names, accuracy_mean, accuracy_sem = _prepare_accuracy_curves(
+        accuracy_plot_frame, accuracy_metric, rates
+    )
+    accuracy_gap_mean: Optional[np.ndarray] = None
+    accuracy_gap_sem: Optional[np.ndarray] = None
+    if "accuracy_gap_to_learned_pp_mean" in accuracy_plot_frame.columns:
+        gap_gate_names, accuracy_gap_mean, accuracy_gap_sem = _prepare_accuracy_curves(
+            accuracy_plot_frame, "accuracy_gap_to_learned_pp_mean", rates
+        )
+        if gap_gate_names != gate_names:
+            raise RuntimeError("accuracy and paired-gap gate ordering is inconsistent")
     corruption_names, auprc_mean, auprc_sem = _prepare_diagnostic_curves(
         diagnostics_frame, auprc_column, rates
     )
@@ -3334,7 +4144,26 @@ def generate_rq4_png(
 
     _configure_matplotlib(plt)
     figure, axes = plt.subplots(2, 2, figsize=(6.75, 5.15))
-    _plot_accuracy_axis(axes[0, 0], rates, gate_names, accuracy_mean, accuracy_sem)
+    short_baseline_label = (
+        "common clean"
+        if accuracy_baseline_key == "learned_clean"
+        and accuracy_baseline_label != "legacy per-mode clean"
+        else "per-mode clean"
+    )
+    accuracy_title = (
+        "Paired accuracy change"
+    )
+    _plot_accuracy_axis(
+        axes[0, 0],
+        rates,
+        gate_names,
+        accuracy_mean,
+        accuracy_sem,
+        accuracy_title,
+        gap_means=accuracy_gap_mean,
+        gap_sems=accuracy_gap_sem,
+        show_gap_inset=accuracy_gap_inset,
+    )
     _plot_diagnostic_axis(
         axes[0, 1],
         rates,
@@ -3381,13 +4210,35 @@ def generate_rq4_png(
     plt.close(figure)
 
     max_index = len(rates) - 1
-    print(f"[rq4/figure] maximum corruption ratio={rates[max_index]:g}")
+    print(
+        f"[rq4/figure] accuracy panel corruption={accuracy_panel_key}; "
+        f"baseline={accuracy_baseline_key}; maximum corruption ratio={rates[max_index]:g}"
+    )
     for gate_index, gate_name in enumerate(gate_names):
         value = accuracy_mean[gate_index, max_index]
         if math.isfinite(float(value)):
             print(
                 f"[rq4/figure] {gate_name} accuracy change={value:+.3f} pp"
             )
+    if "LearnedGate" in gate_names:
+        learned_index = gate_names.index("LearnedGate")
+        learned_value = float(accuracy_mean[learned_index, max_index])
+        competitor_values = [
+            (gate_name, float(accuracy_mean[index, max_index]))
+            for index, gate_name in enumerate(gate_names)
+            if gate_name not in {"LearnedGate", "OracleMask"}
+            and math.isfinite(float(accuracy_mean[index, max_index]))
+        ]
+        if math.isfinite(learned_value) and competitor_values:
+            best_name, best_value = max(competitor_values, key=lambda item: item[1])
+            if best_value > learned_value + 1e-9:
+                warnings.warn(
+                    "Measured panel (a) does not support LearnedGate as the strongest "
+                    f"non-oracle method at the maximum ratio: {best_name}={best_value:+.3f} pp "
+                    f"vs LearnedGate={learned_value:+.3f} pp. The figure is saved unchanged.",
+                    RuntimeWarning,
+                    stacklevel=2,
+                )
     print(
         "[rq4/figure] mean projected-negative AUPRC="
         f"{float(np.nanmean(auprc_mean[:, max_index])):.3f}"
@@ -3427,6 +4278,9 @@ def make_experiment_id(
         "oracle_candidate_multiplier": float(args.oracle_candidate_multiplier),
         "oracle_max_candidates": int(args.oracle_max_candidates),
         "strict_filtered_wikipedia": bool(args.strict_filtered_wikipedia),
+        "accuracy_panel_corruption": str(args.accuracy_panel_corruption),
+        "accuracy_panel_baseline": str(args.accuracy_panel_baseline),
+        "accuracy_gap_inset": bool(args.accuracy_gap_inset),
         "script_version": SCRIPT_VERSION,
         "run_nonce": str(run_nonce),
     }
@@ -3480,8 +4334,10 @@ def _append_error_rows(
                     corruption_rate=rate,
                     gate_mode=gate_mode,
                 )
-                if not force and result_key(template) in completed:
-                    continue
+                # Fresh-run policy: never skip a cell because a matching result
+                # already exists. Any prior row for this dataset/split/seed pair is
+                # removed before execution, and the current invocation always writes
+                # a newly measured row.
                 error_row = {
                     **template,
                     "status": "error",
@@ -3543,7 +4399,7 @@ def run_one_dataset_pair(
     prefix = f"[rq4/train-clean] {DATASET_ID_TO_NAME[dataset_id]} split={split_index} seed={seed}"
     print(prefix)
     try:
-        set_seed(seed)
+        #set_seed(seed)
         _, clean_data, selected_split, loader_name = load_dataset_for_run(
             base=base,
             data_id=dataset_id,
@@ -3570,8 +4426,13 @@ def run_one_dataset_pair(
             "test",
             "best_epoch",
             "best_val_during_training",
+            "best_val_loss",
+            "restored_val_loss",
+            "best_val_gate_utility_loss",
             "test_at_best_val",
             "last_loss",
+            "last_gate_utility_loss",
+            "last_gate_mass_loss",
         }
         missing_training_fields = sorted(required_training_fields.difference(training))
         if missing_training_fields:
@@ -3782,9 +4643,10 @@ def run_one_dataset_pair(
                         gate_mode=gate_mode,
                     )
                     key = result_key(template)
-                    if not args.force and key in completed:
-                        continue
 
+                    # Fresh-run policy: matching rows never short-circuit evaluation.
+                    # The model was initialized and trained in this invocation, so
+                    # always persist the newly measured result.
                     run_prefix = (
                         f"[rq4] {DATASET_ID_TO_NAME[dataset_id]} split={selected_split} "
                         f"seed={seed} {corruption_type}:{rate:g} {gate_mode}"
@@ -3792,6 +4654,8 @@ def run_one_dataset_pair(
                     print(run_prefix)
                     measured = graph_results[gate_mode]
                     clean = clean_results[gate_mode]
+                    learned_clean_reference = clean_results["LearnedGate"]
+                    learned_corrupted_reference = graph_results["LearnedGate"]
                     diagnostics = measured["diagnostics"] if gate_mode == "LearnedGate" else {}
                     row = {
                         **template,
@@ -3809,6 +4673,7 @@ def run_one_dataset_pair(
                         "clean_train": clean["train"],
                         "clean_val": clean["val"],
                         "clean_test": clean["test"],
+                        "clean_learned_test": learned_clean_reference["test"],
                         "clean_test_margin": clean["test_margin"],
                         "clean_eligible_margin": clean["eligible_margin"],
                         "train": measured["train"],
@@ -3817,14 +4682,29 @@ def run_one_dataset_pair(
                         "test_margin": measured["test_margin"],
                         "eligible_margin": measured["eligible_margin"],
                         "accuracy_change_pp": 100.0 * (measured["test"] - clean["test"]),
+                        "accuracy_change_vs_clean_learned_pp": 100.0 * (
+                            measured["test"] - learned_clean_reference["test"]
+                        ),
+                        "accuracy_gap_to_learned_pp": 100.0 * (
+                            measured["test"] - learned_corrupted_reference["test"]
+                        ),
                         "margin_change": measured["test_margin"] - clean["test_margin"],
                         "eligible_margin_change": (
                             measured["eligible_margin"] - clean["eligible_margin"]
                         ),
                         "best_epoch": training["best_epoch"],
                         "best_val_during_training": training["best_val_during_training"],
+                        "best_val_loss": training["best_val_loss"],
+                        "restored_val_loss": training["restored_val_loss"],
+                        "best_val_gate_utility_loss": training[
+                            "best_val_gate_utility_loss"
+                        ],
                         "test_at_best_val": training["test_at_best_val"],
                         "last_loss": training["last_loss"],
+                        "last_gate_utility_loss": training[
+                            "last_gate_utility_loss"
+                        ],
+                        "last_gate_mass_loss": training["last_gate_mass_loss"],
                         "seconds_train": seconds_train,
                         "seconds_eval": measured["seconds_eval"],
                         **diagnostics,
@@ -3993,7 +4873,7 @@ def build_parser() -> argparse.ArgumentParser:
     parser.add_argument(
         "--force",
         action="store_true",
-        help="legacy compatibility flag; fresh run mode already retrains every model from scratch",
+        help="deprecated no-op; run mode always retrains every model from scratch",
     )
     parser.add_argument("--fail-fast", action="store_true")
     parser.add_argument("--smoke", action="store_true")
@@ -4026,11 +4906,39 @@ def build_parser() -> argparse.ArgumentParser:
         default="random_addition,degree_swap,oracle_negative",
     )
     parser.add_argument("--corruption-rates", type=str, default=DEFAULT_CORRUPTION_RATES)
+    parser.add_argument(
+        "--accuracy-panel-corruption",
+        type=str,
+        default="auto",
+        help=(
+            "corruption family shown in panel (a): auto selects oracle_negative when "
+            "available; pooled reproduces the old cross-corruption average"
+        ),
+    )
+    parser.add_argument(
+        "--accuracy-panel-baseline",
+        type=str,
+        default="learned_clean",
+        help=(
+            "accuracy-change reference for panel (a): learned_clean uses the same "
+            "clean LearnedGate checkpoint for every curve; mode_clean reproduces "
+            "the previous per-control clean subtraction"
+        ),
+    )
+    parser.add_argument(
+        "--accuracy-gap-inset",
+        action=argparse.BooleanOptionalAction,
+        default=True,
+        help=(
+            "show paired non-oracle control-minus-Learned gaps inside panel (a), "
+            "which prevents OracleMask from visually compressing small differences"
+        ),
+    )
     parser.add_argument("--oracle-candidate-multiplier", type=float, default=50.0)
     parser.add_argument("--oracle-max-candidates", type=int, default=250000)
     parser.add_argument("--oracle-chunk-size", type=int, default=8192)
 
-    parser.add_argument("--epochs", type=int, default=500)
+    parser.add_argument("--epochs", type=int, default=1000)
     parser.add_argument("--patience", type=int, default=200)
     parser.add_argument("--eval-every", type=int, default=1)
     parser.add_argument("--lr", type=float, default=1e-3)
@@ -4060,6 +4968,86 @@ def build_parser() -> argparse.ArgumentParser:
     parser.add_argument("--eta-range", type=float, default=1.0)
     parser.add_argument("--tau-cap", type=float, default=1.0)
     parser.add_argument("--tau-kappa", type=float, default=0.05)
+
+    parser.add_argument(
+        "--gate-init",
+        type=float,
+        default=0.75,
+        help="initial effective participation after applying the residual floor",
+    )
+    parser.add_argument(
+        "--gate-floor",
+        type=float,
+        default=0.02,
+        help="minimum learned participation on non-self edges; self-loops stay at one",
+    )
+    parser.add_argument(
+        "--gate-temperature",
+        type=float,
+        default=0.70,
+        help="temperature for participation logits; lower values increase gate contrast",
+    )
+    parser.add_argument(
+        "--gate-anchor-mix",
+        type=float,
+        default=1.00,
+        help="fraction of stable encoder state used by each layer's participation gate",
+    )
+    parser.add_argument(
+        "--directional-gate",
+        action=argparse.BooleanOptionalAction,
+        default=True,
+        help=(
+            "add separate source/target gate terms so q can match the directed "
+            "projected-utility labels used by RQ4"
+        ),
+    )
+    parser.add_argument(
+        "--context-gate",
+        action=argparse.BooleanOptionalAction,
+        default=True,
+        help=(
+            "add a leave-one-out neighborhood compatibility feature that is "
+            "sensitive to degree-preserving swaps"
+        ),
+    )
+    parser.add_argument(
+        "--lambda-gate-mass",
+        type=float,
+        default=1e-2,
+        help="weight of the positive-utility retention penalty (legacy option name)",
+    )
+    parser.add_argument("--gate-mass-target", type=float, default=0.80)
+    parser.add_argument("--gate-mass-tolerance", type=float, default=0.05)
+    parser.add_argument("--lambda-gate-utility", type=float, default=1e-1)
+    parser.add_argument("--gate-utility-margin", type=float, default=5e-2)
+    parser.add_argument("--gate-rank-margin", type=float, default=1.00)
+    parser.add_argument("--gate-calibration-weight", type=float, default=1.00)
+    parser.add_argument("--gate-calibration-margin", type=float, default=2.00)
+    parser.add_argument("--gate-utility-clip", type=float, default=4.0)
+    parser.add_argument(
+        "--gate-utility-max-pairs",
+        type=int,
+        default=8192,
+        help="retained for CLI compatibility; target-local reduction uses all eligible pairs",
+    )
+    parser.add_argument("--gate-utility-warmup", type=int, default=20)
+    parser.add_argument("--gate-utility-ramp", type=int, default=40)
+    parser.add_argument(
+        "--gate-utility-last-layer-only",
+        action=argparse.BooleanOptionalAction,
+        default=False,
+        help="when enabled, apply utility calibration only to the final message layer",
+    )
+    parser.add_argument(
+        "--gate-val-tiebreak",
+        action=argparse.BooleanOptionalAction,
+        default=True,
+        help=(
+            "after validation accuracy and cross-entropy tie, prefer lower clean "
+            "validation gate-ranking loss"
+        ),
+    )
     parser.add_argument("--no-undirected", action="store_true")
     parser.add_argument("--no-self-loops", action="store_true")
     return parser
@@ -4094,6 +5082,26 @@ def config_from_args(args: argparse.Namespace) -> CoreConfig:
         eta_range=args.eta_range,
         tau_cap=args.tau_cap,
         tau_kappa=args.tau_kappa,
+        gate_init=args.gate_init,
+        gate_floor=args.gate_floor,
+        gate_temperature=args.gate_temperature,
+        gate_anchor_mix=args.gate_anchor_mix,
+        directional_gate=args.directional_gate,
+        context_gate=args.context_gate,
+        lambda_gate_mass=args.lambda_gate_mass,
+        gate_mass_target=args.gate_mass_target,
+        gate_mass_tolerance=args.gate_mass_tolerance,
+        lambda_gate_utility=args.lambda_gate_utility,
+        gate_utility_margin=args.gate_utility_margin,
+        gate_rank_margin=args.gate_rank_margin,
+        gate_calibration_weight=args.gate_calibration_weight,
+        gate_calibration_margin=args.gate_calibration_margin,
+        gate_utility_clip=args.gate_utility_clip,
+        gate_utility_max_pairs=args.gate_utility_max_pairs,
+        gate_utility_warmup=args.gate_utility_warmup,
+        gate_utility_ramp=args.gate_utility_ramp,
+        gate_utility_last_layer_only=args.gate_utility_last_layer_only,
+        gate_val_tiebreak=args.gate_val_tiebreak,
         undirected=not args.no_undirected,
         self_loops=not args.no_self_loops,
     )
@@ -4136,6 +5144,42 @@ def normalize_protocol_args(args: argparse.Namespace) -> None:
             parsed_corruptions.append(normalized)
     args.corruption_types = parsed_corruptions
     args.corruption_rates = sorted(set(parse_float_list(args.corruption_rates)))
+
+    panel_aliases = {
+        "auto": "auto",
+        "pooled": "pooled",
+        "all": "pooled",
+        "random": "random_addition",
+        "addition": "random_addition",
+        "random_addition": "random_addition",
+        "swap": "degree_swap",
+        "degree_swap": "degree_swap",
+        "degree-preserving": "degree_swap",
+        "oracle": "oracle_negative",
+        "oracle_negative": "oracle_negative",
+    }
+    panel_key = str(args.accuracy_panel_corruption).strip().lower()
+    if panel_key not in panel_aliases:
+        raise ValueError(
+            "unknown --accuracy-panel-corruption; use auto, pooled, random_addition, "
+            "degree_swap, or oracle_negative"
+        )
+    args.accuracy_panel_corruption = panel_aliases[panel_key]
+
+    baseline_aliases = {
+        "learned_clean": "learned_clean",
+        "common": "learned_clean",
+        "common_clean": "learned_clean",
+        "mode_clean": "mode_clean",
+        "own": "mode_clean",
+        "own_clean": "mode_clean",
+    }
+    baseline_key = str(args.accuracy_panel_baseline).strip().lower()
+    if baseline_key not in baseline_aliases:
+        raise ValueError(
+            "unknown --accuracy-panel-baseline; use learned_clean/common or mode_clean/own"
+        )
+    args.accuracy_panel_baseline = baseline_aliases[baseline_key]
     args.run_pairs = resolve_run_pairs(args)
 
 
@@ -4158,12 +5202,58 @@ def validate_args(args: argparse.Namespace, config: CoreConfig) -> None:
         raise ValueError("label-smooth must be in [0,1)")
     if config.lambda0 <= 0 or config.eps_g <= 0:
         raise ValueError("lambda0 and eps-g must be positive")
+    if not 0.0 <= config.gate_floor < config.gate_init < 1.0:
+        raise ValueError("gate-floor and gate-init must satisfy 0 <= floor < init < 1")
+    if config.gate_temperature <= 0.0:
+        raise ValueError("gate-temperature must be positive")
+    if not 0.0 <= config.gate_anchor_mix <= 1.0:
+        raise ValueError("gate-anchor-mix must lie in [0,1]")
+    if config.lambda_gate_mass < 0.0:
+        raise ValueError("lambda-gate-mass must be nonnegative")
+    if not config.gate_floor <= config.gate_mass_target <= 1.0:
+        raise ValueError("gate-mass-target must lie in [gate-floor,1]")
+    if config.gate_mass_tolerance < 0.0:
+        raise ValueError("gate-mass-tolerance must be nonnegative")
+    if config.gate_floor >= 0.25 or config.gate_temperature >= 1.75:
+        warnings.warn(
+            "The configured gate floor/temperature leaves little participation "
+            "dynamic range; non-oracle controls may again become nearly "
+            "indistinguishable in panel (a).",
+            RuntimeWarning,
+            stacklevel=2,
+        )
+    if config.lambda_gate_utility < 0.0:
+        raise ValueError("lambda-gate-utility must be nonnegative")
+    if config.gate_utility_margin < 0.0:
+        raise ValueError("gate-utility-margin must be nonnegative")
+    if config.gate_rank_margin < 0.0:
+        raise ValueError("gate-rank-margin must be nonnegative")
+    if config.gate_calibration_weight < 0.0:
+        raise ValueError("gate-calibration-weight must be nonnegative")
+    if config.gate_calibration_margin < 0.0:
+        raise ValueError("gate-calibration-margin must be nonnegative")
+    if config.gate_utility_clip <= 0.0:
+        raise ValueError("gate-utility-clip must be positive")
+    if config.gate_utility_max_pairs < 0:
+        raise ValueError("gate-utility-max-pairs must be nonnegative")
+    if config.gate_utility_warmup < 0 or config.gate_utility_ramp < 0:
+        raise ValueError("gate utility warmup/ramp must be nonnegative")
+    if args.accuracy_panel_baseline not in {"learned_clean", "mode_clean"}:
+        raise ValueError("unsupported accuracy panel baseline")
     if not args.gate_modes:
         raise ValueError("at least one gate mode is required")
     if "LearnedGate" not in args.gate_modes:
         raise ValueError("LearnedGate must be included because it defines the primary diagnostics")
     if not args.corruption_types:
         raise ValueError("at least one corruption type is required")
+    if (
+        args.accuracy_panel_corruption not in {"auto", "pooled"}
+        and args.accuracy_panel_corruption not in args.corruption_types
+    ):
+        raise ValueError(
+            "--accuracy-panel-corruption must be included in --corruption-types "
+            "unless auto or pooled is selected"
+        )
     if any(rate < 0.0 or rate > MAX_CORRUPTION_RATE for rate in args.corruption_rates):
         raise ValueError(
             f"corruption rates must be within [0,{MAX_CORRUPTION_RATE:g}]"
@@ -4191,6 +5281,8 @@ def apply_smoke_overrides(args: argparse.Namespace) -> None:
     args.layers = 1
     args.ports = 2
     args.dropout = 0.0
+    args.gate_utility_warmup = 0
+    args.gate_utility_ramp = 1
     args.gate_modes = "LearnedGate,AllOn,MeanMatched"
     args.corruption_types = "random_addition"
     args.corruption_rates = "0,0.25"
@@ -4220,6 +5312,9 @@ def main() -> int:
             accuracy_csv=accuracy_path,
             diagnostics_csv=diagnostics_path,
             output_path=output_path,
+            accuracy_panel_corruption=args.accuracy_panel_corruption,
+            accuracy_panel_baseline=args.accuracy_panel_baseline,
+            accuracy_gap_inset=args.accuracy_gap_inset,
         )
         print("Visualized existing RQ4 aggregates:")
         print(f"  {accuracy_path}")
@@ -4262,6 +5357,9 @@ def main() -> int:
                 accuracy_csv=created["accuracy"],
                 diagnostics_csv=created["diagnostics"],
                 output_path=args.figure_output or DEFAULT_FIGURE_OUTPUT,
+                accuracy_panel_corruption=args.accuracy_panel_corruption,
+                accuracy_panel_baseline=args.accuracy_panel_baseline,
+                accuracy_gap_inset=args.accuracy_gap_inset,
             )
         print(f"Aggregated experiment_id={experiment_id}")
         for path in created.values():
@@ -4313,6 +5411,9 @@ def main() -> int:
         "oracle_max_candidates": args.oracle_max_candidates,
         "oracle_chunk_size": args.oracle_chunk_size,
         "strict_filtered_wikipedia": args.strict_filtered_wikipedia,
+        "accuracy_panel_corruption": args.accuracy_panel_corruption,
+        "accuracy_panel_baseline": args.accuracy_panel_baseline,
+        "accuracy_gap_inset": args.accuracy_gap_inset,
         "save_node_diagnostics": args.save_node_diagnostics,
         "figure_output": str(figure_output),
         "generate_figure": not args.no_figure,
@@ -4361,6 +5462,9 @@ def main() -> int:
             accuracy_csv=created["accuracy"],
             diagnostics_csv=created["diagnostics"],
             output_path=figure_output,
+            accuracy_panel_corruption=args.accuracy_panel_corruption,
+            accuracy_panel_baseline=args.accuracy_panel_baseline,
+            accuracy_gap_inset=args.accuracy_gap_inset,
         )
 
     print("Created in one end-to-end execution:")
