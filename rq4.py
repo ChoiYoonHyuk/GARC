@@ -94,7 +94,7 @@ CORRUPTION_TYPES = [
     "oracle_negative",
 ]
 
-SCRIPT_VERSION = "rq4-clean-frozen-v6-official-filtered-wikipedia"
+SCRIPT_VERSION = "rq4-clean-frozen-v7-robust-nonedge-sampling"
 
 FIGURE_GATE_LABELS = {
     "LearnedGate": "Learned",
@@ -768,6 +768,125 @@ def _encode_pair(u: int, v: int, num_nodes: int) -> int:
     return int(lo * int(num_nodes) + hi)
 
 
+def _normalize_eligible_nodes(
+    eligible_nodes: Optional[np.ndarray],
+    num_nodes: int,
+) -> Optional[np.ndarray]:
+    if eligible_nodes is None:
+        return None
+    eligible = np.asarray(eligible_nodes, dtype=np.int64).reshape(-1)
+    if eligible.size == 0:
+        raise ValueError("oracle candidate sampling requires at least one eligible test node")
+    if np.any(eligible < 0) or np.any(eligible >= int(num_nodes)):
+        raise ValueError("eligible_nodes contains an out-of-range node index")
+    return np.unique(eligible)
+
+
+def _candidate_pair_count(num_nodes: int, eligible_nodes: Optional[np.ndarray]) -> int:
+    n = int(num_nodes)
+    if n < 2:
+        return 0
+    total = n * (n - 1) // 2
+    if eligible_nodes is None:
+        return total
+    eligible_count = int(eligible_nodes.size)
+    ineligible_count = n - eligible_count
+    return total - ineligible_count * (ineligible_count - 1) // 2
+
+
+def _nonedge_capacity_from_codes(
+    occupied_codes: np.ndarray,
+    num_nodes: int,
+    eligible_nodes: Optional[np.ndarray],
+) -> int:
+    universe = _candidate_pair_count(num_nodes, eligible_nodes)
+    if eligible_nodes is None:
+        occupied_in_universe = int(occupied_codes.size)
+    else:
+        eligible_mask = np.zeros(int(num_nodes), dtype=bool)
+        eligible_mask[eligible_nodes] = True
+        occupied_u, occupied_v = _decode_codes(occupied_codes, int(num_nodes))
+        occupied_in_universe = int(
+            np.count_nonzero(eligible_mask[occupied_u] | eligible_mask[occupied_v])
+        )
+    return int(universe - occupied_in_universe)
+
+
+def nonedge_capacity(
+    edge_index: Tensor,
+    num_nodes: int,
+    eligible_nodes: Optional[np.ndarray] = None,
+) -> int:
+    eligible = _normalize_eligible_nodes(eligible_nodes, num_nodes)
+    occupied_codes = _unique_undirected_codes(edge_index, num_nodes)
+    return _nonedge_capacity_from_codes(occupied_codes, num_nodes, eligible)
+
+
+def _enumerate_candidate_pair_codes(
+    num_nodes: int,
+    eligible_nodes: Optional[np.ndarray],
+) -> np.ndarray:
+    """Enumerate each admissible undirected pair exactly once.
+
+    When ``eligible_nodes`` is provided, an admissible pair has at least one
+    eligible endpoint. This path is intentionally used only for modest candidate
+    universes or near-saturated sampling requests.
+    """
+    n = int(num_nodes)
+    if n < 2:
+        return np.empty(0, dtype=np.int64)
+
+    eligible_mask: Optional[np.ndarray] = None
+    eligible_sorted: Optional[np.ndarray] = None
+    if eligible_nodes is not None:
+        eligible_sorted = np.asarray(eligible_nodes, dtype=np.int64)
+        eligible_mask = np.zeros(n, dtype=bool)
+        eligible_mask[eligible_sorted] = True
+
+    pieces: list[np.ndarray] = []
+    n64 = np.int64(n)
+    for u in range(n - 1):
+        if eligible_mask is None or bool(eligible_mask[u]):
+            v = np.arange(u + 1, n, dtype=np.int64)
+        else:
+            assert eligible_sorted is not None
+            start = int(np.searchsorted(eligible_sorted, u + 1, side="left"))
+            v = eligible_sorted[start:]
+        if v.size:
+            pieces.append(np.int64(u) * n64 + v)
+
+    if not pieces:
+        return np.empty(0, dtype=np.int64)
+    return np.concatenate(pieces)
+
+
+def _sample_nonedges_by_enumeration(
+    occupied_codes: np.ndarray,
+    num_nodes: int,
+    target: int,
+    rng: np.random.Generator,
+    eligible_nodes: Optional[np.ndarray],
+) -> np.ndarray:
+    candidate_codes = _enumerate_candidate_pair_codes(num_nodes, eligible_nodes)
+    if occupied_codes.size:
+        candidate_codes = candidate_codes[
+            ~np.isin(candidate_codes, occupied_codes, assume_unique=True)
+        ]
+    if target > int(candidate_codes.size):
+        raise RuntimeError(
+            f"internal nonedge-capacity mismatch: requested {target}, "
+            f"enumerated {candidate_codes.size}"
+        )
+    if target == int(candidate_codes.size):
+        result = candidate_codes.copy()
+        rng.shuffle(result)
+        return result
+    selected_indices = rng.choice(candidate_codes.size, size=target, replace=False)
+    result = candidate_codes[selected_indices].copy()
+    rng.shuffle(result)
+    return result
+
+
 def sample_nonedges(
     edge_index: Tensor,
     num_nodes: int,
@@ -775,57 +894,114 @@ def sample_nonedges(
     seed: int,
     eligible_nodes: Optional[np.ndarray] = None,
 ) -> np.ndarray:
+    """Sample unique undirected nonedges, optionally touching eligible nodes.
+
+    The previous rejection-only implementation checked the capacity of the full
+    graph even when oracle candidates were restricted to eligible destinations.
+    On Chameleon this could request more restricted candidates than actually
+    exist and eventually raise ``nonedge sampling did not converge``. This
+    implementation computes the restricted capacity first and switches to exact
+    enumeration for small or near-saturated candidate spaces.
+    """
     target = int(count)
     if target <= 0:
         return np.empty(0, dtype=np.int64)
 
-    occupied = set(int(code) for code in _unique_undirected_codes(edge_index, num_nodes))
-    total_capacity = num_nodes * (num_nodes - 1) // 2 - len(occupied)
-    if target > total_capacity:
-        raise ValueError(f"requested {target} nonedges, only {total_capacity} are available")
+    n = int(num_nodes)
+    eligible = _normalize_eligible_nodes(eligible_nodes, n)
+    occupied_codes = _unique_undirected_codes(edge_index, n)
+    capacity = _nonedge_capacity_from_codes(occupied_codes, n, eligible)
+    if target > capacity:
+        scope = "eligible-endpoint " if eligible is not None else ""
+        raise ValueError(
+            f"requested {target} {scope}nonedges, only {capacity} are available"
+        )
 
     rng = np.random.default_rng(seed)
-    accepted: set[int] = set()
-    attempts = 0
-    eligible_array = None
-    if eligible_nodes is not None:
-        eligible_array = np.asarray(eligible_nodes, dtype=np.int64)
-        if eligible_array.size == 0:
-            raise ValueError("oracle candidate sampling requires at least one eligible test node")
+    universe = _candidate_pair_count(n, eligible)
+    saturation = target / max(1, capacity)
 
-    while len(accepted) < target:
-        attempts += 1
-        if attempts > 500:
-            raise RuntimeError("nonedge sampling did not converge")
-        remaining = target - len(accepted)
-        batch = max(8192, min(2_000_000, remaining * 8))
-        if eligible_array is None:
-            u = rng.integers(0, num_nodes, size=batch, dtype=np.int64)
-            v = rng.integers(0, num_nodes, size=batch, dtype=np.int64)
+    # Exact enumeration is both faster and guaranteed to terminate on the
+    # filtered Wikipedia graphs, whose candidate universes are modest. It also
+    # handles requests that consume a large fraction of the restricted space.
+    enumeration_limit = 5_000_000
+    if universe <= enumeration_limit or (capacity <= enumeration_limit and saturation >= 0.20):
+        return _sample_nonedges_by_enumeration(
+            occupied_codes=occupied_codes,
+            num_nodes=n,
+            target=target,
+            rng=rng,
+            eligible_nodes=eligible,
+        )
+
+    occupied = set(int(code) for code in occupied_codes)
+    accepted: set[int] = set()
+    no_progress_rounds = 0
+    max_rounds = 2_000
+    acceptance_fraction = capacity / max(1, universe)
+
+    for _ in range(max_rounds):
+        if len(accepted) >= target:
+            break
+        before = len(accepted)
+        remaining = target - before
+        expected_draws = int(math.ceil(1.5 * remaining / max(acceptance_fraction, 1e-6)))
+        batch = max(8192, min(2_000_000, expected_draws))
+
+        if eligible is None:
+            u = rng.integers(0, n, size=batch, dtype=np.int64)
+            v = rng.integers(0, n, size=batch, dtype=np.int64)
         else:
-            target_endpoint = rng.choice(eligible_array, size=batch, replace=True)
-            other_endpoint = rng.integers(0, num_nodes, size=batch, dtype=np.int64)
+            eligible_endpoint = rng.choice(eligible, size=batch, replace=True)
+            other_endpoint = rng.integers(0, n, size=batch, dtype=np.int64)
             flip = rng.random(batch) < 0.5
-            u = np.where(flip, target_endpoint, other_endpoint)
-            v = np.where(flip, other_endpoint, target_endpoint)
+            u = np.where(flip, eligible_endpoint, other_endpoint)
+            v = np.where(flip, other_endpoint, eligible_endpoint)
 
         nonself = u != v
-        u = u[nonself]
-        v = v[nonself]
-        if u.size == 0:
+        if not np.any(nonself):
+            no_progress_rounds += 1
             continue
-        lo = np.minimum(u, v)
-        hi = np.maximum(u, v)
-        codes = np.unique(lo * np.int64(num_nodes) + hi)
-        for code in codes:
-            integer = int(code)
-            if integer in occupied or integer in accepted:
-                continue
-            accepted.add(integer)
-            if len(accepted) >= target:
-                break
+        lo = np.minimum(u[nonself], v[nonself])
+        hi = np.maximum(u[nonself], v[nonself])
+        codes = np.unique(lo * np.int64(n) + hi)
+        if occupied_codes.size:
+            codes = codes[~np.isin(codes, occupied_codes, assume_unique=False)]
+        if accepted and codes.size:
+            accepted_array = np.fromiter(accepted, dtype=np.int64, count=len(accepted))
+            codes = codes[~np.isin(codes, accepted_array, assume_unique=False)]
+        if codes.size:
+            rng.shuffle(codes)
+            accepted.update(int(code) for code in codes[:remaining])
 
-    result = np.asarray(sorted(accepted), dtype=np.int64)
+        if len(accepted) == before:
+            no_progress_rounds += 1
+        else:
+            no_progress_rounds = 0
+
+        if no_progress_rounds >= 25:
+            break
+
+    if len(accepted) < target:
+        # A final exact fallback is safe only when the universe is bounded. The
+        # error message otherwise reports capacity/progress instead of an opaque
+        # convergence failure.
+        fallback_limit = 20_000_000
+        if universe <= fallback_limit:
+            return _sample_nonedges_by_enumeration(
+                occupied_codes=occupied_codes,
+                num_nodes=n,
+                target=target,
+                rng=rng,
+                eligible_nodes=eligible,
+            )
+        raise RuntimeError(
+            "nonedge sampling stalled despite sufficient capacity: "
+            f"sampled {len(accepted)}/{target}, capacity={capacity}, universe={universe}. "
+            "Reduce --oracle-max-candidates or --oracle-candidate-multiplier."
+        )
+
+    result = np.fromiter(accepted, dtype=np.int64, count=len(accepted))
     rng.shuffle(result)
     return result[:target]
 
@@ -2095,12 +2271,35 @@ def build_oracle_negative_plan(
     if target <= 0:
         return CorruptionPlan(kind="oracle_negative", original_unique_edges=original_count)
 
-    candidate_count = max(target, int(math.ceil(target * float(candidate_multiplier))))
-    candidate_count = min(candidate_count, int(max_candidates))
+    requested_candidate_count = max(
+        target, int(math.ceil(target * float(candidate_multiplier)))
+    )
+    candidate_count = min(requested_candidate_count, int(max_candidates))
     if candidate_count < target:
         raise ValueError("oracle candidate cap is smaller than the required corruption set")
 
     eligible_nodes = torch.nonzero(eligible_mask, as_tuple=False).flatten().detach().cpu().numpy()
+    candidate_capacity = nonedge_capacity(
+        edge_index=clean_data.edge_index,
+        num_nodes=int(clean_data.num_nodes),
+        eligible_nodes=eligible_nodes,
+    )
+    if candidate_capacity < target:
+        raise ValueError(
+            "oracle corruption cannot realize the requested maximum ratio: "
+            f"need {target} eligible-endpoint nonedges, only {candidate_capacity} exist"
+        )
+    if candidate_count > candidate_capacity:
+        warnings.warn(
+            "oracle candidate request exceeds the eligible-endpoint nonedge space; "
+            f"capping {candidate_count} candidates to the exact capacity "
+            f"{candidate_capacity}. The requested corruption set of {target} edges "
+            "remains feasible.",
+            RuntimeWarning,
+            stacklevel=2,
+        )
+        candidate_count = candidate_capacity
+
     candidates = sample_nonedges(
         edge_index=clean_data.edge_index,
         num_nodes=int(clean_data.num_nodes),
@@ -2126,6 +2325,9 @@ def build_oracle_negative_plan(
         addition_codes=selected,
         metadata={
             "candidate_count": int(candidate_count),
+            "requested_candidate_count": int(requested_candidate_count),
+            "candidate_capacity": int(candidate_capacity),
+            "candidate_count_capped": bool(candidate_count < requested_candidate_count),
             "selected_negative_fraction": float(np.mean(selected_scores < 0.0)),
             "selected_score_mean": float(selected_scores.mean()),
             "selected_score_max": float(selected_scores.max()),
@@ -2512,6 +2714,62 @@ def _style_figure_axis(axis: Any, rates: Sequence[float]) -> None:
     axis.grid(linewidth=0.4, alpha=0.35)
 
 
+def _set_auto_ylim_from_all_series(
+    axis: Any,
+    mean_series: Sequence[np.ndarray],
+    sem_series: Optional[Sequence[np.ndarray]] = None,
+    *,
+    include_zero: bool = False,
+    padding_fraction: float = 0.08,
+    minimum_padding: float = 1e-3,
+) -> None:
+    """Set y-limits from every finite series, including SEM envelopes.
+
+    This prevents a high-valued series (for example, Oracle negative) from being
+    clipped when the other curves occupy a much narrower range.
+    """
+    if padding_fraction < 0.0:
+        raise ValueError("padding_fraction must be nonnegative")
+    if minimum_padding < 0.0:
+        raise ValueError("minimum_padding must be nonnegative")
+
+    finite_values: list[np.ndarray] = []
+    sem_series = sem_series or []
+
+    for index, means in enumerate(mean_series):
+        mean_array = np.asarray(means, dtype=float).reshape(-1)
+        if index < len(sem_series):
+            sem_array = np.asarray(sem_series[index], dtype=float).reshape(-1)
+            if sem_array.shape != mean_array.shape:
+                raise ValueError("mean and SEM arrays must have matching shapes")
+            sem_array = np.nan_to_num(sem_array, nan=0.0, posinf=0.0, neginf=0.0)
+        else:
+            sem_array = np.zeros_like(mean_array)
+
+        valid = np.isfinite(mean_array)
+        if np.any(valid):
+            finite_values.append(mean_array[valid] - sem_array[valid])
+            finite_values.append(mean_array[valid] + sem_array[valid])
+
+    if include_zero:
+        finite_values.append(np.asarray([0.0], dtype=float))
+
+    if not finite_values:
+        return
+
+    values = np.concatenate(finite_values)
+    values = values[np.isfinite(values)]
+    if values.size == 0:
+        return
+
+    lower = float(values.min())
+    upper = float(values.max())
+    span = upper - lower
+    reference = max(abs(lower), abs(upper), 1.0)
+    padding = max(minimum_padding, padding_fraction * (span if span > 0.0 else reference))
+    axis.set_ylim(lower - padding, upper + padding)
+
+
 def _plot_curve_with_sem(
     axis: Any,
     rates: Sequence[float],
@@ -2556,6 +2814,12 @@ def _plot_accuracy_axis(
             line_styles[gate_index % len(line_styles)],
         )
     axis.axhline(0.0, linewidth=0.7, linestyle="--", alpha=0.45)
+    _set_auto_ylim_from_all_series(
+        axis,
+        [means[index] for index in range(len(gate_names))],
+        [sems[index] for index in range(len(gate_names))],
+        include_zero=True,
+    )
     axis.set_title("Paired test-accuracy change")
     axis.set_ylabel("Accuracy change (pp)")
     _style_figure_axis(axis, rates)
@@ -2590,6 +2854,11 @@ def _plot_diagnostic_axis(
             markers[corruption_index % len(markers)],
             line_styles[corruption_index % len(line_styles)],
         )
+    _set_auto_ylim_from_all_series(
+        axis,
+        [means[index] for index in range(len(corruption_names))],
+        [sems[index] for index in range(len(corruption_names))],
+    )
     axis.set_title(title)
     axis.set_ylabel(ylabel)
     _style_figure_axis(axis, rates)
@@ -2610,6 +2879,11 @@ def _plot_deviation_axis(
     )
     _plot_curve_with_sem(
         axis, rates, bound_mean, bound_sem, "Upper bound", "s", "--"
+    )
+    _set_auto_ylim_from_all_series(
+        axis,
+        [observed_mean, bound_mean],
+        [observed_sem, bound_sem],
     )
     axis.set_title("Aggregate deviation and bound")
     axis.set_ylabel(r"$\ell_2$ deviation")
