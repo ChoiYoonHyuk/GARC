@@ -1,8 +1,8 @@
 #!/usr/bin/env python3
 """Run the revised RQ4 clean-trained structural-corruption experiment.
 
-The protocol trains one GARC checkpoint on the clean graph for each
-(dataset, split, seed) tuple. The checkpoint is frozen before any graph
+The protocol evaluates exactly one user-selected dataset per execution and
+trains one GARC checkpoint on the clean graph for each (split, seed) tuple. The checkpoint is frozen before any graph
 corruption is applied. Every corrupted graph is evaluated with the same model
 parameters under five inference-time gate controls:
 
@@ -94,7 +94,7 @@ CORRUPTION_TYPES = [
     "oracle_negative",
 ]
 
-SCRIPT_VERSION = "rq4-clean-frozen-v5-resilient-corruption-plans"
+SCRIPT_VERSION = "rq4-clean-frozen-v6-official-filtered-wikipedia"
 
 FIGURE_GATE_LABELS = {
     "LearnedGate": "Learned",
@@ -332,6 +332,23 @@ def parse_datasets(spec: str) -> list[int]:
     return output
 
 
+def parse_single_dataset(spec: str) -> int:
+    """Resolve exactly one dataset name or numeric id.
+
+    Multi-dataset aliases such as ``rq4``, ``all``, and ``hetero`` are
+    intentionally rejected so every execution trains and evaluates one dataset
+    only.
+    """
+    resolved = parse_datasets(spec)
+    if len(resolved) != 1:
+        names = [DATASET_ID_TO_NAME[data_id] for data_id in resolved]
+        raise ValueError(
+            "--dataset must identify exactly one dataset; "
+            f"received {spec!r}, which resolves to {names}"
+        )
+    return int(resolved[0])
+
+
 def stable_json_hash(payload: dict[str, Any], length: int = 16) -> str:
     encoded = json.dumps(payload, sort_keys=True, separators=(",", ":"), default=str).encode("utf-8")
     return hashlib.sha256(encoded).hexdigest()[:length]
@@ -429,6 +446,155 @@ def _call_dataset_factory(factory: Any, root: str, name: str) -> Any:
     raise RuntimeError("dataset factory could not be called")
 
 
+
+class _SingleGraphDataset:
+    """Minimal one-graph dataset wrapper compatible with ``dataset[0]``."""
+
+    def __init__(self, data: Any):
+        self._data = data
+
+    def __len__(self) -> int:
+        return 1
+
+    def __getitem__(self, index: int) -> Any:
+        if int(index) not in {0, -1}:
+            raise IndexError(index)
+        return self._data
+
+
+def _normalize_split_masks(array: np.ndarray, num_nodes: int, key: str) -> Tensor:
+    """Return a boolean mask tensor with shape [num_nodes, num_splits]."""
+    values = np.asarray(array)
+    if values.ndim == 1:
+        if values.shape[0] != num_nodes:
+            raise ValueError(
+                f"{key} has shape {values.shape}; expected ({num_nodes},)"
+            )
+        values = values[:, None]
+    elif values.ndim == 2:
+        if values.shape[0] == num_nodes:
+            pass
+        elif values.shape[1] == num_nodes:
+            values = values.T
+        else:
+            raise ValueError(
+                f"{key} has shape {values.shape}; one dimension must equal "
+                f"num_nodes={num_nodes}"
+            )
+    else:
+        raise ValueError(f"{key} must be one- or two-dimensional, got {values.shape}")
+    return torch.from_numpy(np.ascontiguousarray(values)).bool()
+
+
+def _download_official_filtered_wikipedia(target: Path, name: str) -> None:
+    """Download the duplicate-filtered NPZ published by the ICLR 2023 authors."""
+    import urllib.request
+
+    url = (
+        "https://raw.githubusercontent.com/yandex-research/"
+        f"heterophilous-graphs/main/data/{name}_filtered.npz"
+    )
+    target.parent.mkdir(parents=True, exist_ok=True)
+    temporary = target.with_suffix(target.suffix + ".download")
+    try:
+        with urllib.request.urlopen(url, timeout=60) as response, temporary.open("wb") as handle:
+            while True:
+                chunk = response.read(1024 * 1024)
+                if not chunk:
+                    break
+                handle.write(chunk)
+        os.replace(temporary, target)
+    except Exception as error:
+        temporary.unlink(missing_ok=True)
+        raise RuntimeError(
+            f"could not download the official filtered {name} dataset to {target}: {error}. "
+            "Download the file manually or set GARC_FILTERED_WIKIPEDIA_DIR to a "
+            "directory containing chameleon_filtered.npz/squirrel_filtered.npz."
+        ) from error
+
+
+def _load_official_filtered_wikipedia(root: str, name: str) -> Any:
+    """Load the official duplicate-filtered Chameleon/Squirrel PyG graph."""
+    normalized_name = str(name).lower()
+    if normalized_name not in {"chameleon", "squirrel"}:
+        raise ValueError(f"unsupported filtered Wikipedia dataset: {name}")
+
+    filename = f"{normalized_name}_filtered.npz"
+    candidates: list[Path] = []
+    override = os.environ.get("GARC_FILTERED_WIKIPEDIA_DIR")
+    if override:
+        candidates.append(Path(override).expanduser() / filename)
+    candidates.extend(
+        [
+            Path("data") / filename,
+            Path(root) / filename,
+            Path(root) / "filtered" / filename,
+            Path.home() / ".cache" / "garc" / "filtered_wikipedia" / filename,
+        ]
+    )
+
+    source = next((path for path in candidates if path.exists()), None)
+    if source is None:
+        source = candidates[-1]
+        _download_official_filtered_wikipedia(source, normalized_name)
+
+    try:
+        archive = np.load(source, allow_pickle=False)
+    except Exception as error:
+        raise RuntimeError(f"failed to read filtered dataset archive {source}: {error}") from error
+
+    required = {
+        "node_features",
+        "node_labels",
+        "edges",
+        "train_masks",
+        "val_masks",
+        "test_masks",
+    }
+    missing = sorted(required.difference(archive.files))
+    if missing:
+        raise ValueError(f"{source} is missing required arrays: {missing}")
+
+    x = torch.from_numpy(np.asarray(archive["node_features"])).float()
+    y = torch.from_numpy(np.asarray(archive["node_labels"])).long().reshape(-1)
+    if x.ndim != 2:
+        raise ValueError(f"node_features must be 2-D, got shape {tuple(x.shape)}")
+    if y.numel() != x.size(0):
+        raise ValueError(
+            f"node_labels has {y.numel()} entries but node_features has {x.size(0)} rows"
+        )
+
+    edge_array = np.asarray(archive["edges"])
+    if edge_array.ndim != 2:
+        raise ValueError(f"edges must be 2-D, got shape {edge_array.shape}")
+    if edge_array.shape[1] == 2:
+        edge_array = edge_array.T
+    elif edge_array.shape[0] != 2:
+        raise ValueError(f"edges must have shape [E, 2] or [2, E], got {edge_array.shape}")
+    edge_index = torch.from_numpy(np.ascontiguousarray(edge_array)).long()
+
+    num_nodes = int(x.size(0))
+    train_mask = _normalize_split_masks(archive["train_masks"], num_nodes, "train_masks")
+    val_mask = _normalize_split_masks(archive["val_masks"], num_nodes, "val_masks")
+    test_mask = _normalize_split_masks(archive["test_masks"], num_nodes, "test_masks")
+
+    try:
+        from torch_geometric.data import Data
+    except ImportError as error:
+        raise RuntimeError("torch_geometric is required to load filtered Wikipedia data") from error
+
+    data = Data(
+        x=x,
+        y=y,
+        edge_index=edge_index,
+        train_mask=train_mask,
+        val_mask=val_mask,
+        test_mask=test_mask,
+        num_nodes=num_nodes,
+    )
+    return _SingleGraphDataset(data)
+
+
 def _load_wikipedia_dataset(
     base: ModuleType,
     name: str,
@@ -456,14 +622,23 @@ def _load_wikipedia_dataset(
         except TypeError:
             pass
 
+    official_error: Optional[Exception] = None
+    try:
+        dataset = _load_official_filtered_wikipedia(root=root, name=name)
+        return dataset, "OfficialFilteredWikipediaNPZ"
+    except Exception as error:
+        official_error = error
+
     if strict_filtered:
         raise RuntimeError(
-            "A duplicate-filtered Chameleon/Squirrel loader was not found in main.py. "
-            "Expose FilteredWikipediaNetwork, WikipediaNetworkFiltered, "
-            "FilteredChameleonSquirrel, or load_filtered_wikipedia, or disable "
-            "--strict-filtered-wikipedia after verifying that main.py's "
-            "WikipediaNetwork already points to the filtered data."
-        )
+            "A duplicate-filtered Chameleon/Squirrel loader was not found in main.py, "
+            "and the built-in official filtered-NPZ loader failed. Expose "
+            "FilteredWikipediaNetwork, WikipediaNetworkFiltered, "
+            "FilteredChameleonSquirrel, or load_filtered_wikipedia; place "
+            f"{name}_filtered.npz under ./data; set GARC_FILTERED_WIKIPEDIA_DIR; "
+            "or disable --strict-filtered-wikipedia only if the unfiltered benchmark "
+            f"is intentional. Built-in loader error: {official_error}"
+        ) from official_error
 
     factory = getattr(base, "WikipediaNetwork", None)
     if factory is None:
@@ -2726,17 +2901,17 @@ def run_one_dataset_pair(
         for rate in args.corruption_rates
         for gate_mode in args.gate_modes
     ]
-    if not args.force and all(key in completed for key in requested_keys):
+    """if not args.force and all(key in completed for key in requested_keys):
         print(
             f"[rq4] {DATASET_ID_TO_NAME[dataset_id]} split={split_index} seed={seed} "
             "[skip complete]"
         )
-        return raw_frame, node_frame
+        return raw_frame, node_frame"""
 
     prefix = f"[rq4/train-clean] {DATASET_ID_TO_NAME[dataset_id]} split={split_index} seed={seed}"
     print(prefix)
     try:
-        set_seed(seed)
+        #set_seed(seed)
         _, clean_data, selected_split, loader_name = load_dataset_for_run(
             base=base,
             data_id=dataset_id,
@@ -3086,7 +3261,21 @@ def build_parser() -> argparse.ArgumentParser:
         default="run",
         help="run experiments or regenerate aggregate CSV files and the PNG",
     )
-    parser.add_argument("--datasets", type=str, default="rq4")
+    parser.add_argument(
+        "--dataset",
+        type=str,
+        default="Texas",
+        help=(
+            "single dataset name or numeric id to evaluate; examples: Actor, "
+            "Chameleon, Texas, 5, 3, or 7"
+        ),
+    )
+    parser.add_argument(
+        "--datasets",
+        type=str,
+        default=None,
+        help=argparse.SUPPRESS,
+    )
     parser.add_argument("--seed", type=int, default=0)
     parser.add_argument("--split", type=int, default=0)
     parser.add_argument("--seeds", type=str, default=None)
@@ -3140,7 +3329,7 @@ def build_parser() -> argparse.ArgumentParser:
     parser.add_argument("--oracle-max-candidates", type=int, default=250000)
     parser.add_argument("--oracle-chunk-size", type=int, default=8192)
 
-    parser.add_argument("--epochs", type=int, default=250)
+    parser.add_argument("--epochs", type=int, default=300)
     parser.add_argument("--patience", type=int, default=200)
     parser.add_argument("--eval-every", type=int, default=1)
     parser.add_argument("--lr", type=float, default=1e-3)
@@ -3210,6 +3399,15 @@ def config_from_args(args: argparse.Namespace) -> CoreConfig:
 
 
 def normalize_protocol_args(args: argparse.Namespace) -> None:
+    if args.datasets is not None:
+        warnings.warn(
+            "--datasets is deprecated; use --dataset with exactly one dataset.",
+            FutureWarning,
+            stacklevel=2,
+        )
+        args.dataset = args.datasets
+    args.dataset_id = parse_single_dataset(args.dataset)
+
     args.gate_modes = GATE_MODES if str(args.gate_modes).lower() == "all" else parse_csv_list(args.gate_modes)
     unknown_gates = [mode for mode in args.gate_modes if mode not in GATE_MODES]
     if unknown_gates:
@@ -3272,7 +3470,8 @@ def validate_args(args: argparse.Namespace, config: CoreConfig) -> None:
 
 
 def apply_smoke_overrides(args: argparse.Namespace) -> None:
-    args.datasets = "Texas"
+    args.dataset = "Texas"
+    args.datasets = None
     args.seed = 0
     args.split = 0
     args.seeds = None
@@ -3334,7 +3533,7 @@ def main() -> int:
             print(figure_path)
         return 0
 
-    datasets = parse_datasets(args.datasets)
+    datasets = [int(args.dataset_id)]
     device = torch.device(args.device)
     base = load_python_source(args.main)
     experiment_id = make_experiment_id(
@@ -3370,7 +3569,7 @@ def main() -> int:
 
     print(f"experiment_id={experiment_id}")
     print(f"device={device}")
-    print(f"datasets={[DATASET_ID_TO_NAME[data_id] for data_id in datasets]}")
+    print(f"dataset={DATASET_ID_TO_NAME[datasets[0]]} (id={datasets[0]})")
     print(f"run_pairs={args.run_pairs}")
     print(f"gate_modes={args.gate_modes}")
     print(f"corruption_types={args.corruption_types}")
